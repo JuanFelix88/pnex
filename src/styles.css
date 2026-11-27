@@ -225,6 +225,10 @@ nav,
   opacity: 1;
 }
 
+#terminal-container.terminal-reveal-instant {
+  transition: none;
+}
+
 #terminal,
 #terminal .xterm {
   width: 100%;
@@ -993,6 +997,10 @@ nav,
   overflow: hidden;
   background: var(--terminal-background);
   transition: opacity 150ms ease;
+}
+
+#loading-screen[hidden] {
+  display: none;
 }
 
 #loading-screen.loading-screen-dismissed {

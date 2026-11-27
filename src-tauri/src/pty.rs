@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
 };
 use tauri::{Emitter, EventTarget, WebviewWindow};
@@ -16,7 +16,7 @@ use tauri::{Emitter, EventTarget, WebviewWindow};
 const TERMINAL_EXIT_EVENT: &str = "terminal:exit";
 const TERMINAL_ERROR_EVENT: &str = "terminal:error";
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 pub struct TerminalSize {
     pub cols: u16,
     pub rows: u16,
@@ -29,6 +29,7 @@ pub struct TerminalStarted {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) startup_command: Option<String>,
     pub(crate) output_mode: String,
+    pub(crate) heated: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -49,90 +50,284 @@ struct TerminalIo {
     writer: Box<dyn Write + Send>,
 }
 
-struct ActiveTerminal {
-    id: u64,
+struct TerminalProcess {
     io: Mutex<TerminalIo>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    output: TerminalOutput,
 }
 
-#[derive(Clone, Default)]
-pub struct PtyState {
-    active: Arc<Mutex<HashMap<String, Arc<ActiveTerminal>>>>,
-    next_session_id: Arc<AtomicU64>,
-}
-
-impl PtyState {
-    pub fn start(
-        &self,
-        window: WebviewWindow,
-        output: TerminalOutput,
-        size: TerminalSize,
+impl TerminalProcess {
+    fn spawn(
+        size: PtySize,
         shell: &str,
-        start_directory: &str,
-        home_directory: &Path,
-    ) -> Result<TerminalStarted, String> {
-        let window_label = window.label().to_owned();
-        let size = sanitize_size(size)?;
-        let pty_system = native_pty_system();
-        let pair = pty_system.openpty(size).map_err(display_error)?;
+        directory: &Path,
+    ) -> Result<(Arc<Self>, Box<dyn Read + Send>), String> {
+        let pair = native_pty_system().openpty(size).map_err(display_error)?;
         let reader = pair.master.try_clone_reader().map_err(display_error)?;
+        let writer = pair.master.take_writer().map_err(display_error)?;
         let mut command = shell_command(shell);
         command.env("TERM", "xterm-256color");
         command.env("PNEX", "1");
-        command.cwd(resolve_start_directory(start_directory, home_directory));
-        let mut child = pair.slave.spawn_command(command).map_err(display_error)?;
-        let mut writer = pair.master.take_writer().map_err(display_error)?;
-        writer
-            .write_all(prompt_initializer(shell).as_bytes())
-            .and_then(|_| writer.flush())
-            .map_err(display_error)?;
-        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
-
-        {
-            let mut active = self.active.lock().map_err(lock_error)?;
-            if active.contains_key(&window_label) {
-                let _ = child.kill();
-                return Err("A terminal session is already running in this window.".to_owned());
-            }
-
-            active.insert(
-                window_label.clone(),
-                Arc::new(ActiveTerminal {
-                    id: session_id,
-                    io: Mutex::new(TerminalIo {
-                        master: pair.master,
-                        writer,
-                    }),
-                    child: Mutex::new(child),
-                    output: output.clone(),
-                }),
-            );
-        }
-
-        let output_mode = output.mode().to_owned();
-        self.spawn_reader(window, output, session_id, reader);
-        Ok(TerminalStarted {
-            session_id,
-            startup_command: None,
-            output_mode,
-        })
+        command.cwd(directory);
+        let child = pair.slave.spawn_command(command).map_err(display_error)?;
+        let process = Arc::new(Self {
+            io: Mutex::new(TerminalIo {
+                master: pair.master,
+                writer,
+            }),
+            child: Mutex::new(child),
+        });
+        process.write(prompt_initializer(shell).as_bytes())?;
+        Ok((process, reader))
     }
 
-    pub fn write(&self, window_label: &str, data: &[u8]) -> Result<(), String> {
-        let terminal = self.terminal(window_label)?;
-        let mut io = terminal.io.lock().map_err(session_lock_error)?;
+    fn write(&self, data: &[u8]) -> Result<(), String> {
+        let mut io = self.io.lock().map_err(session_lock_error)?;
         io.writer
             .write_all(data)
             .and_then(|_| io.writer.flush())
             .map_err(display_error)
     }
 
-    pub fn resize(&self, window_label: &str, size: TerminalSize) -> Result<(), String> {
-        let size = sanitize_size(size)?;
-        let terminal = self.terminal(window_label)?;
-        let io = terminal.io.lock().map_err(session_lock_error)?;
+    fn resize(&self, size: PtySize) -> Result<(), String> {
+        let io = self.io.lock().map_err(session_lock_error)?;
+        if io.master.get_size().is_ok_and(|current| current == size) {
+            return Ok(());
+        }
         io.master.resize(size).map_err(display_error)
+    }
+
+    fn stop(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
+            }
+        }
+    }
+}
+
+impl Drop for TerminalProcess {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct ActiveTerminal {
+    id: u64,
+    process: Arc<TerminalProcess>,
+    output: TerminalOutput,
+}
+
+#[derive(Clone)]
+struct Attachment {
+    window: WebviewWindow,
+    output: TerminalOutput,
+    session_id: u64,
+}
+
+const MAX_HEATED_OUTPUT: usize = 128 * 1024;
+
+// Only the reader writes to the buffer. The attachment takes the same lock
+// while replaying it, so live output cannot overtake the startup bytes.
+enum HeatedOutput<T = Attachment> {
+    Buffer(Vec<u8>),
+    Attached(T),
+    Closed,
+}
+
+struct HeatedTerminal {
+    shell: String,
+    directory: PathBuf,
+    process: Arc<TerminalProcess>,
+    output: Arc<Mutex<HeatedOutput>>,
+}
+
+impl HeatedTerminal {
+    fn spawn(
+        size: PtySize,
+        shell: &str,
+        directory: PathBuf,
+    ) -> Result<(Self, Box<dyn Read + Send>), String> {
+        let (process, reader) = TerminalProcess::spawn(size, shell, &directory)?;
+        Ok((
+            Self {
+                shell: shell.to_owned(),
+                directory,
+                process,
+                output: Arc::new(Mutex::new(HeatedOutput::Buffer(Vec::new()))),
+            },
+            reader,
+        ))
+    }
+
+    fn matches(&self, shell: &str, directory: &Path) -> bool {
+        self.shell == shell
+            && self.directory == directory
+            && self
+                .output
+                .lock()
+                .is_ok_and(|output| matches!(*output, HeatedOutput::Buffer(_)))
+    }
+}
+
+#[derive(Default)]
+struct Heating {
+    enabled: bool,
+    spare: Option<HeatedTerminal>,
+}
+
+enum ReaderTarget {
+    Live(Attachment),
+    Heating(Arc<Mutex<HeatedOutput>>, Weak<TerminalProcess>),
+}
+
+#[derive(Clone, Default)]
+pub struct PtyState {
+    active: Arc<Mutex<HashMap<String, Arc<ActiveTerminal>>>>,
+    next_session_id: Arc<AtomicU64>,
+    heating: Arc<Mutex<Heating>>,
+    latest_heat_request: Arc<AtomicU64>,
+}
+
+impl PtyState {
+    pub fn set_heating(&self, enabled: bool) -> Result<(), String> {
+        let mut heating = self.heating.lock().map_err(lock_error)?;
+        heating.enabled = enabled;
+        if !enabled {
+            self.next_heat_request();
+            heating.spare = None;
+        }
+        Ok(())
+    }
+
+    pub fn next_heat_request(&self) -> u64 {
+        self.latest_heat_request.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    // Called on a blocking worker, never from the window construction path.
+    pub fn heat(
+        &self,
+        shell: &str,
+        directory: PathBuf,
+        size: TerminalSize,
+        request: u64,
+    ) -> Result<(), String> {
+        if !is_bash(shell) {
+            return Ok(());
+        }
+        let size = sanitize_size(size)?;
+        let mut heating = self.heating.lock().map_err(lock_error)?;
+        if !heating.enabled
+            || self.latest_heat_request.load(Ordering::Relaxed) != request
+            || heating
+                .spare
+                .as_ref()
+                .is_some_and(|spare| spare.matches(shell, &directory))
+        {
+            return Ok(());
+        }
+
+        heating.spare = None;
+        let (spare, reader) = HeatedTerminal::spawn(size, shell, directory)?;
+        self.spawn_reader(
+            ReaderTarget::Heating(spare.output.clone(), Arc::downgrade(&spare.process)),
+            reader,
+        );
+        heating.spare = Some(spare);
+        Ok(())
+    }
+
+    fn take_heated(&self, shell: &str, directory: &Path) -> Option<HeatedTerminal> {
+        // A gesture never waits for the standby worker to finish spawning.
+        let mut heating = self.heating.try_lock().ok()?;
+        if heating.enabled
+            && heating
+                .spare
+                .as_ref()
+                .is_some_and(|spare| spare.matches(shell, directory))
+        {
+            heating.spare.take()
+        } else {
+            None
+        }
+    }
+
+    pub fn start(
+        &self,
+        window: WebviewWindow,
+        output: TerminalOutput,
+        size: TerminalSize,
+        shell: &str,
+        directory: &Path,
+        use_heating: bool,
+    ) -> Result<TerminalStarted, String> {
+        let size = sanitize_size(size)?;
+        let session_id = self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let started = TerminalStarted {
+            session_id,
+            startup_command: None,
+            output_mode: output.mode().to_owned(),
+            heated: false,
+        };
+        let target = Attachment {
+            window,
+            output,
+            session_id,
+        };
+
+        if let Some(spare) = use_heating
+            .then(|| self.take_heated(shell, directory))
+            .flatten()
+        {
+            let mut buffered = spare.output.lock().map_err(session_lock_error)?;
+            if let HeatedOutput::Buffer(bytes) = &*buffered {
+                if spare.process.resize(size).is_ok() {
+                    self.register(&target, spare.process)?;
+                    if !bytes.is_empty() {
+                        if let Err(error) = target.output.send(bytes) {
+                            Self::clear_if_current(&self.active, target.window.label(), session_id);
+                            return Err(error);
+                        }
+                    }
+                    *buffered = HeatedOutput::Attached(target);
+                    return Ok(TerminalStarted {
+                        heated: true,
+                        ..started
+                    });
+                }
+            }
+        }
+
+        let (process, reader) = TerminalProcess::spawn(size, shell, directory)?;
+        self.register(&target, process)?;
+        self.spawn_reader(ReaderTarget::Live(target), reader);
+        Ok(started)
+    }
+
+    fn register(&self, target: &Attachment, process: Arc<TerminalProcess>) -> Result<(), String> {
+        let mut active = self.active.lock().map_err(lock_error)?;
+        let label = target.window.label();
+        if active.contains_key(label) {
+            return Err("A terminal session is already running in this window.".to_owned());
+        }
+        active.insert(
+            label.to_owned(),
+            Arc::new(ActiveTerminal {
+                id: target.session_id,
+                process,
+                output: target.output.clone(),
+            }),
+        );
+        Ok(())
+    }
+
+    pub fn write(&self, window_label: &str, data: &[u8]) -> Result<(), String> {
+        self.terminal(window_label)?.process.write(data)
+    }
+
+    pub fn resize(&self, window_label: &str, size: TerminalSize) -> Result<(), String> {
+        self.terminal(window_label)?
+            .process
+            .resize(sanitize_size(size)?)
     }
 
     pub fn stop(&self, window_label: &str) {
@@ -143,9 +338,7 @@ impl PtyState {
             .and_then(|mut active| active.remove(window_label));
         if let Some(terminal) = terminal {
             terminal.output.close();
-            if let Ok(mut child) = terminal.child.lock() {
-                let _ = child.kill();
-            }
+            terminal.process.stop();
         }
     }
 
@@ -158,60 +351,56 @@ impl PtyState {
             .ok_or_else(|| "No terminal session is running.".to_owned())
     }
 
-    fn spawn_reader(
-        &self,
-        window: WebviewWindow,
-        output: TerminalOutput,
-        session_id: u64,
-        mut reader: Box<dyn Read + Send>,
-    ) {
-        let state = self.clone();
-        let window_label = window.label().to_owned();
-
+    fn spawn_reader(&self, target: ReaderTarget, mut reader: Box<dyn Read + Send>) {
+        let active = Arc::downgrade(&self.active);
         std::thread::spawn(move || {
             let mut buffer = [0_u8; 65_536];
-
-            loop {
-                match reader.read(&mut buffer) {
-                    Ok(0) => break,
-                    Ok(length) => {
-                        if !state.is_current(&window_label, session_id) {
-                            return;
-                        }
-
-                        if let Err(error) = output.send(&buffer[..length]) {
-                            if state.is_current(&window_label, session_id) {
-                                let _ = window.emit_to(
-                                    EventTarget::webview_window(window.label()),
-                                    TERMINAL_ERROR_EVENT,
-                                    TerminalError {
-                                        session_id,
-                                        message: error,
-                                    },
-                                );
-                            }
-                            break;
-                        }
-                    }
-                    Err(error) => {
-                        if state.is_current(&window_label, session_id) {
-                            let _ = window.emit_to(
-                                EventTarget::webview_window(window.label()),
-                                TERMINAL_ERROR_EVENT,
-                                TerminalError {
-                                    session_id,
-                                    message: error.to_string(),
-                                },
-                            );
-                        }
-                        break;
-                    }
+            let (target, mut result) = match target {
+                ReaderTarget::Live(target) => (target, reader.read(&mut buffer)),
+                ReaderTarget::Heating(output, process) => {
+                    let Some(attached) =
+                        buffer_detached_output(&mut *reader, &output, &process, &mut buffer)
+                    else {
+                        return;
+                    };
+                    attached
                 }
+            };
+
+            let Some(active) = active.upgrade() else {
+                return;
+            };
+            let Attachment {
+                window,
+                output,
+                session_id,
+            } = target;
+            let label = window.label();
+            while Self::is_current(&active, label, session_id) {
+                let sent = match result {
+                    Ok(0) => break,
+                    Ok(len) => output.send(&buffer[..len]),
+                    Err(error) => Err(error.to_string()),
+                };
+                if let Err(message) = sent {
+                    if Self::is_current(&active, label, session_id) {
+                        let _ = window.emit_to(
+                            EventTarget::webview_window(label),
+                            TERMINAL_ERROR_EVENT,
+                            TerminalError {
+                                session_id,
+                                message,
+                            },
+                        );
+                    }
+                    break;
+                }
+                result = reader.read(&mut buffer);
             }
 
-            if state.clear_if_current(&window_label, session_id) {
+            if Self::clear_if_current(&active, label, session_id) {
                 let _ = window.emit_to(
-                    EventTarget::webview_window(window.label()),
+                    EventTarget::webview_window(label),
                     TERMINAL_EXIT_EVENT,
                     TerminalExit { session_id },
                 );
@@ -219,8 +408,12 @@ impl PtyState {
         });
     }
 
-    fn is_current(&self, window_label: &str, session_id: u64) -> bool {
-        self.active
+    fn is_current(
+        active: &Mutex<HashMap<String, Arc<ActiveTerminal>>>,
+        window_label: &str,
+        session_id: u64,
+    ) -> bool {
+        active
             .lock()
             .ok()
             .and_then(|active| {
@@ -231,8 +424,12 @@ impl PtyState {
             .unwrap_or(false)
     }
 
-    fn clear_if_current(&self, window_label: &str, session_id: u64) -> bool {
-        let Ok(mut active) = self.active.lock() else {
+    fn clear_if_current(
+        active: &Mutex<HashMap<String, Arc<ActiveTerminal>>>,
+        window_label: &str,
+        session_id: u64,
+    ) -> bool {
+        let Ok(mut active) = active.lock() else {
             return false;
         };
 
@@ -240,12 +437,75 @@ impl PtyState {
             .get(window_label)
             .is_some_and(|terminal| terminal.id == session_id)
         {
-            active.remove(window_label);
-            true
+            let terminal = active.remove(window_label);
+            drop(active);
+            terminal.is_some()
         } else {
             false
         }
     }
+}
+
+fn buffer_detached_output<T: Clone>(
+    reader: &mut dyn Read,
+    output: &Mutex<HeatedOutput<T>>,
+    process: &Weak<TerminalProcess>,
+    buffer: &mut [u8],
+) -> Option<(T, std::io::Result<usize>)> {
+    #[cfg(target_os = "windows")]
+    let mut result = read_conpty_start(reader, process, buffer);
+    #[cfg(not(target_os = "windows"))]
+    let mut result = reader.read(buffer);
+
+    loop {
+        let mut output = output.lock().ok()?;
+        match &mut *output {
+            HeatedOutput::Attached(target) => return Some((target.clone(), result)),
+            HeatedOutput::Closed => return None,
+            HeatedOutput::Buffer(bytes) => match result {
+                Ok(len) if len > 0 && bytes.len() + len <= MAX_HEATED_OUTPUT => {
+                    bytes.extend_from_slice(&buffer[..len]);
+                }
+                _ => {
+                    *output = HeatedOutput::Closed;
+                    drop(output);
+                    if let Some(process) = process.upgrade() {
+                        process.stop();
+                    }
+                    return None;
+                }
+            },
+        }
+        drop(output);
+        result = reader.read(buffer);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_conpty_start(
+    reader: &mut dyn Read,
+    process: &Weak<TerminalProcess>,
+    buffer: &mut [u8],
+) -> std::io::Result<usize> {
+    // portable-pty creates ConPTY with INHERIT_CURSOR. A real xterm would
+    // answer the query; a detached terminal starts at row 1, column 1.
+    const QUERY: &[u8] = b"\x1b[6n";
+    let prefix = &mut buffer[..QUERY.len()];
+    reader.read_exact(prefix)?;
+    if prefix != QUERY {
+        return Ok(QUERY.len());
+    }
+    let process = process.upgrade().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    process.write(b"\x1b[1;1R").map_err(std::io::Error::other)?;
+    drop(process);
+    reader.read(buffer)
+}
+
+fn is_bash(shell: &str) -> bool {
+    let (program, _) = parse_shell(shell);
+    program.rsplit(['/', '\\']).next().is_some_and(|name| {
+        name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe")
+    })
 }
 
 fn sanitize_size(size: TerminalSize) -> Result<PtySize, String> {
@@ -299,8 +559,8 @@ fn prompt_initializer(shell: &str) -> &'static str {
         "$global:__pnex_prompt_id = 0; function prompt { $code = if ($?) { 0 } else { 1 }; $cwd = (Get-Location).Path; $global:__pnex_prompt_id += 1; Write-Host -NoNewline (\"$([char]27)]7777;anchor=$($global:__pnex_prompt_id)$([char]7)$([char]27)]7777;exit=${code}$([char]7)$([char]27)]7777;cwd=${cwd}$([char]7)$([char]27)[8m$([char]0xE000)$($global:__pnex_prompt_id)$([char]0xE001)$([char]27)[28m\"); \"`n  \" }; cls\r\r"
     } else if shell.contains("cmd.exe") || shell.trim() == "cmd" {
         "cls\r"
-    } else if shell.contains("bash") {
-        "printf '\\033]0;Welcome to Pnex\\007'; __pnex_prompt_id=0; __pnex_prompt_context(){ __pnex_exit_code=\"$?\"; __pnex_cwd=\"$PWD\"; __pnex_prompt_id=$((__pnex_prompt_id + 1)); }; PROMPT_COMMAND=__pnex_prompt_context; PS1='\\[\\e]7777;anchor=${__pnex_prompt_id}\\a\\e]7777;exit=${__pnex_exit_code}\\a\\e]7777;cwd=${__pnex_cwd}\\a\\e[8m\\]\u{e000}${__pnex_prompt_id}\u{e001}\\[\\e[28m\\]\\n  '; clear\r"
+    } else if is_bash(shell.as_str()) {
+        "printf '\\033]0;Welcome to Pnex\\007'; __pnex_prompt_id=0; __pnex_prompt_context(){ __pnex_exit_code=\"$?\"; __pnex_cwd=\"$PWD\"; __pnex_prompt_id=$((__pnex_prompt_id + 1)); }; PROMPT_COMMAND=__pnex_prompt_context; PS1='\\[\\e]7777;anchor=${__pnex_prompt_id}\\a\\e]7777;exit=${__pnex_exit_code}\\a\\e]7777;cwd=${__pnex_cwd}\\a\\e[8m\\]\u{e000}${__pnex_prompt_id}\u{e001}\\[\\e[28m\\]\\n  '; if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )); then PS0=$'\\e]7777;exec=start\\a'\"${PS0-}\"; printf '\\033]7777;exec=enabled\\007'; fi; clear\r"
     } else {
         "__pnex_prompt_id=0; __pnex_prompt_context(){ __pnex_exit_code=\"$?\"; __pnex_cwd=\"$PWD\"; __pnex_prompt_id=$((__pnex_prompt_id + 1)); }; PROMPT_COMMAND=__pnex_prompt_context; PS1='\\[\\e]7777;anchor=${__pnex_prompt_id}\\a\\e]7777;exit=${__pnex_exit_code}\\a\\e]7777;cwd=${__pnex_cwd}\\a\\e[8m\\]\u{e000}${__pnex_prompt_id}\u{e001}\\[\\e[28m\\]\\n  '; clear\r"
     }
@@ -318,7 +578,7 @@ fn default_shell() -> String {
     }
 }
 
-fn resolve_start_directory(start_directory: &str, home_directory: &Path) -> PathBuf {
+pub(crate) fn resolve_start_directory(start_directory: &str, home_directory: &Path) -> PathBuf {
     let start_directory = start_directory.trim();
     if start_directory.is_empty() || start_directory == "~" {
         return home_directory.to_owned();
@@ -378,6 +638,86 @@ mod tests {
     #[test]
     fn cmd_receives_only_valid_cmd_syntax() {
         assert_eq!(prompt_initializer("cmd.exe"), "cls\r");
+    }
+
+    #[test]
+    fn only_bash_uses_heating() {
+        assert!(super::is_bash("/bin/bash"));
+        assert!(super::is_bash(
+            r#""C:\Program Files\Git\bin\bash.exe" --login -i"#
+        ));
+        assert!(!super::is_bash("pwsh.exe"));
+        assert!(!super::is_bash("my-bash-wrapper"));
+    }
+
+    #[test]
+    fn heats_a_real_bash_prompt_without_a_window_when_bash_is_installed() {
+        use super::{buffer_detached_output, HeatedOutput, TerminalProcess};
+        use std::{
+            sync::{mpsc, Arc, Mutex},
+            time::{Duration, Instant},
+        };
+
+        let directory = tempfile::tempdir().expect("working directory");
+        #[cfg(target_os = "windows")]
+        let shell = {
+            let config = crate::config::ConfigStore::load(directory.path().to_owned()).unwrap();
+            let (exe, _) = super::parse_shell(&config.get().unwrap().shell);
+            format!("\"{exe}\" --noprofile --norc -i")
+        };
+        #[cfg(not(target_os = "windows"))]
+        let shell = if std::path::Path::new("/bin/bash").is_file() {
+            "/bin/bash --noprofile --norc -i".to_owned()
+        } else {
+            return;
+        };
+        if !super::is_bash(&shell) {
+            eprintln!("Bash is not installed; skipping PTY smoke test.");
+            return;
+        }
+
+        let size = sanitize_size(TerminalSize { cols: 80, rows: 24 }).unwrap();
+        let (process, mut reader) =
+            TerminalProcess::spawn(size, &shell, directory.path()).expect("start detached Bash");
+        let output = Arc::new(Mutex::new(HeatedOutput::<()>::Buffer(Vec::new())));
+        let thread_output = output.clone();
+        let weak_process = Arc::downgrade(&process);
+        let (finished, reader_done) = mpsc::channel();
+        std::thread::spawn(move || {
+            buffer_detached_output(&mut *reader, &thread_output, &weak_process, &mut [0; 4096]);
+            finished.send(()).unwrap();
+        });
+
+        let has_marker = |marker: &[u8]| match &*output.lock().unwrap() {
+            HeatedOutput::Buffer(bytes) => {
+                bytes.windows(marker.len()).any(|window| window == marker)
+            }
+            _ => panic!("Detached Bash stopped before the prompt"),
+        };
+        let wait_for_marker = |marker: &[u8]| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !has_marker(marker) {
+                assert!(
+                    Instant::now() < deadline,
+                    "Detached Bash did not emit {:?}",
+                    String::from_utf8_lossy(marker),
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for_marker(b"\x1b]7777;cwd=");
+        if cfg!(target_os = "windows") || has_marker(b"\x1b]7777;exec=enabled") {
+            wait_for_marker(b"\x1b]7777;exec=enabled");
+            process
+                .write(b"echo pnex-test\r")
+                .expect("submit a command");
+            wait_for_marker(b"\x1b]7777;exec=start");
+        }
+
+        drop(process);
+        reader_done
+            .recv_timeout(Duration::from_secs(5))
+            .expect("detached reader stops when its PTY closes");
     }
 
     #[test]

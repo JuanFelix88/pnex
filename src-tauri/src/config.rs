@@ -137,6 +137,7 @@ pub struct AppConfig {
     pub header_loading: HeaderLoadingSettings,
     pub terminal_motion: TerminalMotionSettings,
     pub keyboard_feedback: KeyboardFeedbackSettings,
+    pub terminal_heating: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
 }
@@ -154,6 +155,7 @@ impl Default for AppConfig {
             header_loading: HeaderLoadingSettings::default(),
             terminal_motion: TerminalMotionSettings::default(),
             keyboard_feedback: KeyboardFeedbackSettings::default(),
+            terminal_heating: true,
             extra: BTreeMap::new(),
         }
     }
@@ -299,6 +301,7 @@ impl ConfigStore {
         config.header_loading = current.header_loading.clone();
         config.terminal_motion = current.terminal_motion.clone();
         config.keyboard_feedback = current.keyboard_feedback.clone();
+        config.terminal_heating = current.terminal_heating;
         validate(&config)?;
         persist(&self.path, &config)?;
         *current = config;
@@ -351,6 +354,15 @@ impl ConfigStore {
         let mut next = current.clone();
         next.keyboard_feedback = keyboard_feedback;
         validate(&next)?;
+        persist(&self.path, &next)?;
+        *current = next;
+        Ok(())
+    }
+
+    pub fn save_terminal_heating(&self, enabled: bool) -> Result<(), String> {
+        let mut current = self.config.lock().map_err(lock_error)?;
+        let mut next = current.clone();
+        next.terminal_heating = enabled;
         persist(&self.path, &next)?;
         *current = next;
         Ok(())
@@ -505,6 +517,21 @@ mod tests {
         assert!(store.path().is_file());
 
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn terminal_heating_defaults_on_and_persists_disable_across_stale_saves() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let home = directory.path();
+        fs::write(home.join("pnex-config.json"), r#"{"shell":"bash"}"#).expect("legacy config");
+        let store = ConfigStore::load(home.to_path_buf()).expect("config store");
+        let stale = store.get().expect("config");
+        assert!(stale.terminal_heating);
+        store.save_terminal_heating(false).expect("disable heating");
+        store.save(stale).expect("save stale config");
+
+        let reloaded = ConfigStore::load(home.to_path_buf()).expect("reload config");
+        assert!(!reloaded.get().expect("config").terminal_heating);
     }
 
     #[cfg(target_os = "windows")]

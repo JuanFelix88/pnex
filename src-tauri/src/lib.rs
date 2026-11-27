@@ -8,7 +8,7 @@ use config::{
     LiquidCursorSettings, TerminalMotionSettings,
 };
 use notification::{Notification, NotificationSystem};
-use pty::{PtyState, TerminalSize, TerminalStarted};
+use pty::{resolve_start_directory, PtyState, TerminalSize, TerminalStarted};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -39,7 +39,14 @@ struct WindowDragPosition {
 }
 
 #[derive(Default)]
-struct WindowStartDirectories(Mutex<HashMap<String, (String, Option<String>)>>);
+struct WindowStartDirectories(Mutex<HashMap<String, WindowStart>>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct WindowStart {
+    directory: String,
+    command: Option<String>,
+    use_heating: bool,
+}
 
 #[derive(Default)]
 struct AppCloseState(Mutex<Option<HashSet<String>>>);
@@ -50,15 +57,23 @@ impl WindowStartDirectories {
         window_label: String,
         directory: String,
         command: Option<String>,
+        use_heating: bool,
     ) -> Result<(), String> {
         self.0
             .lock()
             .map_err(|_| "Window start state is unavailable.".to_owned())?
-            .insert(window_label, (directory, command));
+            .insert(
+                window_label,
+                WindowStart {
+                    directory,
+                    command,
+                    use_heating,
+                },
+            );
         Ok(())
     }
 
-    fn take(&self, window_label: &str) -> Result<Option<(String, Option<String>)>, String> {
+    fn take(&self, window_label: &str) -> Result<Option<WindowStart>, String> {
         Ok(self
             .0
             .lock()
@@ -278,6 +293,41 @@ fn discard_terminal_output(
 }
 
 #[tauri::command]
+fn set_terminal_heating(
+    app: AppHandle,
+    config: State<'_, ConfigStore>,
+    pty: State<'_, PtyState>,
+    enabled: bool,
+) -> Result<(), String> {
+    config.save_terminal_heating(enabled)?;
+    pty.set_heating(enabled)?;
+    app.emit("terminal-heating-changed", enabled)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn warm_terminal(
+    window: WebviewWindow,
+    state: State<'_, PtyState>,
+    config: State<'_, ConfigStore>,
+    directory: String,
+    size: TerminalSize,
+) -> Result<(), String> {
+    let config = config.get()?;
+    if !config.terminal_heating || !window.is_focused().unwrap_or(false) {
+        return Ok(());
+    }
+    let pty = state.inner().clone();
+    let request = state.next_heat_request();
+    tauri::async_runtime::spawn_blocking(move || {
+        let directory = validate_directory(directory)?;
+        pty.heat(&config.shell, directory.into(), size, request)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 fn start_terminal(
     window: WebviewWindow,
     state: State<'_, PtyState>,
@@ -289,10 +339,19 @@ fn start_terminal(
 ) -> Result<TerminalStarted, String> {
     let config = config_store.get()?;
     let inherited = directories.take(window.label())?;
-    let start_directory = inherited
-        .as_ref()
-        .map(|(directory, _)| directory.as_str())
-        .unwrap_or(&config.start_directory);
+    let directory = resolve_start_directory(
+        inherited
+            .as_ref()
+            .map(|start| start.directory.as_str())
+            .unwrap_or(&config.start_directory),
+        config_store.home_directory(),
+    );
+    let use_heating = inherited.as_ref().is_some_and(|start| start.use_heating);
+    // The resolved cwd is enough to start a spare. A later prompt can retarget
+    // it if the shell profile changed cwd; that newer request takes precedence.
+    let heating_request = (config.terminal_heating
+        && (use_heating || window.label() == "main" || window.is_focused().unwrap_or(false)))
+    .then(|| state.next_heat_request());
     let terminal_output = TerminalOutput::channel(output);
     #[cfg(target_os = "windows")]
     let terminal_output = window
@@ -307,10 +366,20 @@ fn start_terminal(
         terminal_output,
         size,
         &config.shell,
-        start_directory,
-        config_store.home_directory(),
+        &directory,
+        use_heating,
     )?;
-    started.startup_command = inherited.and_then(|(_, command)| command);
+    if let Some(request) = heating_request {
+        let pty = state.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let result = canonical_shell_directory(directory)
+                .and_then(|directory| pty.heat(&config.shell, directory.into(), size, request));
+            if let Err(error) = result {
+                eprintln!("Could not warm the terminal: {error}");
+            }
+        });
+    }
+    started.startup_command = inherited.and_then(|start| start.command);
     Ok(started)
 }
 
@@ -386,7 +455,12 @@ async fn new_window(
     let corrected_position = drag_position.map(corrected_drag_position).transpose()?;
 
     if let Some(directory) = directory {
-        directories.set(label.clone(), directory, command)?;
+        directories.set(
+            label.clone(),
+            directory,
+            command,
+            corrected_position.is_some(),
+        )?;
     }
 
     let builder =
@@ -429,7 +503,11 @@ fn corrected_drag_position(position: WindowDragPosition) -> Result<(f64, f64), S
 }
 
 fn validate_directory(directory: String) -> Result<String, String> {
-    let directory = fs::canonicalize(normalize_directory(&directory))
+    canonical_shell_directory(normalize_directory(&directory))
+}
+
+fn canonical_shell_directory(directory: impl AsRef<std::path::Path>) -> Result<String, String> {
+    let directory = fs::canonicalize(directory)
         .map_err(|_| "The inherited directory is no longer available.".to_owned())?;
     if !directory.is_dir() {
         return Err("The inherited path is not a directory.".to_owned());
@@ -439,11 +517,15 @@ fn validate_directory(directory: String) -> Result<String, String> {
 
 fn validate_command(command: String) -> Result<String, String> {
     const MAX_COMMAND_BYTES: usize = 32_768;
-    let command = command.trim();
-    if command.is_empty() || command.len() > MAX_COMMAND_BYTES || command.contains(['\r', '\n']) {
+    if command.trim().is_empty()
+        || command.len() > MAX_COMMAND_BYTES
+        || command
+            .chars()
+            .any(|character| character.is_control() && character != '\t')
+    {
         return Err("The inherited command must be one non-empty line.".to_owned());
     }
-    Ok(command.to_owned())
+    Ok(command)
 }
 
 #[cfg(target_os = "windows")]
@@ -658,6 +740,7 @@ mod tests {
                 "pnex-window-1".to_owned(),
                 "C:\\workspace".to_owned(),
                 Some("pnpm build".to_owned()),
+                false,
             )
             .expect("window start state");
 
@@ -665,7 +748,11 @@ mod tests {
             directories
                 .take("pnex-window-1")
                 .expect("window start state"),
-            Some(("C:\\workspace".to_owned(), Some("pnpm build".to_owned())))
+            Some(super::WindowStart {
+                directory: "C:\\workspace".to_owned(),
+                command: Some("pnpm build".to_owned()),
+                use_heating: false,
+            })
         );
         assert_eq!(
             directories
@@ -679,7 +766,7 @@ mod tests {
     fn inherited_commands_are_single_line() {
         assert_eq!(
             super::validate_command("  pnpm build  ".to_owned()).expect("command"),
-            "pnpm build"
+            "  pnpm build  "
         );
         assert!(super::validate_command("echo one\necho two".to_owned()).is_err());
     }
@@ -711,13 +798,17 @@ pub fn run() {
                 .unwrap_or_else(|| env!("CARGO_PKG_NAME").to_owned());
             let notification_system =
                 NotificationSystem::new(app_name, app.config().identifier.clone(), tauri::is_dev());
-            app.manage(ConfigStore::load(home_directory)?);
+            let config_store = ConfigStore::load(home_directory)?;
+            app.state::<PtyState>()
+                .set_heating(config_store.get()?.terminal_heating)?;
+            app.manage(config_store);
             app.manage(notification_system);
             if let Some(directory) = std::env::args().nth(1) {
                 app.state::<WindowStartDirectories>().set(
                     "main".to_owned(),
                     validate_directory(directory)?,
                     None,
+                    false,
                 )?;
             }
             Ok(())
@@ -742,6 +833,8 @@ pub fn run() {
             write_terminal,
             resize_terminal,
             stop_terminal,
+            set_terminal_heating,
+            warm_terminal,
             #[cfg(debug_assertions)]
             toggle_devtools,
             new_window,
@@ -779,6 +872,11 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running pnex");
+        .build(tauri::generate_context!())
+        .expect("error while building pnex")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                let _ = app.state::<PtyState>().set_heating(false);
+            }
+        });
 }

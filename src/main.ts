@@ -33,6 +33,7 @@ interface AppConfig {
   headerLoading?: Partial<HeaderLoadingSettings>;
   terminalMotion?: Partial<TerminalMotionSettings>;
   keyboardFeedback?: Partial<KeyboardFeedbackSettings>;
+  terminalHeating: boolean;
 }
 
 interface LiquidCursorConfigChanged {
@@ -72,6 +73,7 @@ interface TerminalStarted {
   sessionId: number;
   startupCommand?: string;
   outputMode: "channel" | "shared";
+  heated: boolean;
 }
 
 interface TerminalExit {
@@ -95,6 +97,7 @@ type MenuAction =
   | "reset-session"
   | "close-app"
   | "open-config"
+  | "toggle-terminal-heating"
   | "copy"
   | "paste"
   | "select-all"
@@ -142,6 +145,10 @@ let pendingExitCode = 0;
 let inputBuffer = "";
 let lastCommand = "";
 let acceptingShellCommand = false;
+let shellConfirmsExecution = false;
+let pendingCloneCommand: string | null = null;
+let runningCloneCommand: string | null = null;
+let replayableCommandInput = true;
 let pendingStartupCommand: string | null = null;
 let shellTitle: string | null = null;
 let shellName = "bash";
@@ -159,7 +166,10 @@ let activeHud: PromptHud | null = null;
 let focusedHud: PromptHud | null = null;
 let selectionShimmerId = 0;
 let terminalRevealed = false;
-let waitingForResetHud = false;
+let firstPromptRendered = false;
+let activeSessionHeated = false;
+let terminalRevealTimer: number | null = null;
+let terminalHeating = false;
 let liquidCursorSaveQueue = Promise.resolve();
 let headerLoadingSaveQueue = Promise.resolve();
 let terminalMotionSaveQueue = Promise.resolve();
@@ -195,8 +205,11 @@ function requiredElement<T extends HTMLElement = HTMLElement>(selector: string):
 
 function showLoadingScreen(): void {
   terminalRevealed = false;
-  terminalContainer.classList.remove("terminal-revealed");
+  firstPromptRendered = false;
+  activeSessionHeated = false;
+  terminalContainer.classList.remove("terminal-revealed", "terminal-reveal-instant");
   loadingScreen.classList.remove("loading-screen-dismissed");
+  loadingScreen.hidden = false;
   document.body.append(loadingScreen);
 }
 
@@ -207,14 +220,28 @@ function dismissLoadingScreen(): void {
   }, { once: true });
 }
 
-function revealTerminal(): void {
+function revealTerminal(immediately = false): void {
   if (terminalRevealed) return;
   terminalRevealed = true;
-  terminalContainer.classList.add("terminal-revealed");
-  if (waitingForResetHud) {
-    waitingForResetHud = false;
-    dismissLoadingScreen();
+  if (terminalRevealTimer !== null) {
+    window.clearTimeout(terminalRevealTimer);
+    terminalRevealTimer = null;
   }
+
+  if (immediately) terminalContainer.classList.add("terminal-reveal-instant");
+  if (immediately || loadingScreen.hidden) loadingScreen.remove();
+  else dismissLoadingScreen();
+  terminalContainer.classList.add("terminal-revealed");
+}
+
+function revealFirstPrompt(): void {
+  if (firstPromptRendered && activeSessionId !== null) revealTerminal(activeSessionHeated);
+}
+
+function warmCurrentDirectory(terminal: Terminal): void {
+  if (!terminalHeating || !isWindowFocused || activeSessionId === null || !currentCwd) return;
+  void invoke("warm_terminal", { directory: currentCwd, size: currentSize(terminal) })
+    .catch((error: unknown) => console.warn("Could not warm the terminal.", error));
 }
 
 function setupLoadingScreenDragging(): void {
@@ -704,28 +731,35 @@ function writeTerminalOutput(
   terminal: Terminal,
   inputShadow: InputShadow,
   data: Uint8Array,
+  connectionVersion: number,
   onProcessed?: () => void,
 ): void {
   const shadowRevision = inputShadow.currentRevision();
   terminal.write(data, () => {
     inputShadow.clearIfRevision(shadowRevision);
     onProcessed?.();
+    if (connectionVersion === terminalConnectionVersion && !terminalRevealed && currentCwd) {
+      firstPromptRendered = true;
+      revealFirstPrompt();
+    }
   });
 }
 
 async function connectTerminal(terminal: Terminal, inputShadow: InputShadow): Promise<void> {
   const connectionVersion = ++terminalConnectionVersion;
+  // Fallback for shells that do not emit the Pnex prompt or take longer to start.
+  terminalRevealTimer = window.setTimeout(() => revealTerminal(), 3_000);
   const output = new Channel<ArrayBuffer>();
   output.onmessage = (data) => {
     if (connectionVersion === terminalConnectionVersion) {
-      writeTerminalOutput(terminal, inputShadow, new Uint8Array(data));
+      writeTerminalOutput(terminal, inputShadow, new Uint8Array(data), connectionVersion);
     }
   };
 
   const sharedOutput = await prepareSharedTerminalOutput(
     (data, onProcessed) => {
       if (connectionVersion === terminalConnectionVersion) {
-        writeTerminalOutput(terminal, inputShadow, data, onProcessed);
+        writeTerminalOutput(terminal, inputShadow, data, connectionVersion, onProcessed);
       } else {
         onProcessed();
       }
@@ -749,6 +783,10 @@ async function connectTerminal(terminal: Terminal, inputShadow: InputShadow): Pr
     sharedOutput?.dispose();
   }
   activeSessionId = started.sessionId;
+  activeSessionHeated = started.heated;
+  revealFirstPrompt();
+  if (!started.heated && !terminalRevealed) loadingScreen.hidden = false;
+  warmCurrentDirectory(terminal);
   pendingStartupCommand = started.startupCommand ?? null;
   runPendingStartupCommand(terminal);
   terminal.focus();
@@ -762,8 +800,11 @@ async function setupTerminalSessionEvents(): Promise<void> {
         activeSharedTerminalOutput = null;
         sharedOutput?.closeAfterDrain();
         activeSessionId = null;
+        acceptingShellCommand = false;
+        clearTrackedCommand();
         oscProgressRunning = false;
         clearTitleProgress();
+        revealTerminal();
         showError("The terminal session has ended.");
       }
     }),
@@ -771,6 +812,7 @@ async function setupTerminalSessionEvents(): Promise<void> {
       if (payload.sessionId === activeSessionId) {
         oscProgressRunning = false;
         clearTitleProgress();
+        revealTerminal();
         showError(`Terminal error: ${payload.message}`);
       }
     }),
@@ -781,7 +823,6 @@ async function resetTerminalSession(terminal: Terminal, inputShadow: InputShadow
   if (resetSessionPromise) return resetSessionPromise;
 
   resetSessionPromise = (async () => {
-    waitingForResetHud = true;
     showLoadingScreen();
     terminalConnectionVersion += 1;
     activeSharedTerminalOutput?.dispose();
@@ -790,7 +831,8 @@ async function resetTerminalSession(terminal: Terminal, inputShadow: InputShadow
     acceptingShellCommand = false;
     pendingStartupCommand = null;
     currentCwd = "";
-    inputBuffer = "";
+    shellConfirmsExecution = false;
+    clearTrackedCommand();
     lastCommand = "";
     shellTitle = null;
     pendingExitCode = 0;
@@ -886,11 +928,16 @@ function setupTerminal(
     liquidCursor.pulseTyping();
     inputShadow.show(data);
     terminalMotion.pulseTyping(data, activeHud?.element.querySelector<HTMLElement>(".prompt-hud-glow") ?? null);
+    // Input before Bash confirms execution can be a continuation of the line.
+    if (!acceptingShellCommand) pendingCloneCommand = null;
     const submittedCommand = acceptingShellCommand ? trackCommand(data) : null;
 
     if (submittedCommand !== null) {
       acceptingShellCommand = false;
-      updateWindowTitle(true, submittedCommand);
+      const replay = commandForClone(submittedCommand);
+      if (shellConfirmsExecution) pendingCloneCommand = replay;
+      else runningCloneCommand = replay;
+      updateWindowTitle(true, submittedCommand.trim());
 
       if (activeHud) {
         activeHud.status = "running";
@@ -991,6 +1038,12 @@ function setupPromptHud(terminal: Terminal): void {
     } else if (key === "exit") {
       const exitCode = Number.parseInt(value, 10);
       pendingExitCode = Number.isFinite(exitCode) ? exitCode : 1;
+    } else if (key === "exec") {
+      if (value === "enabled") shellConfirmsExecution = true;
+      if (value === "start" && pendingCloneCommand !== null) {
+        runningCloneCommand = pendingCloneCommand;
+        pendingCloneCommand = null;
+      }
     } else if (key === "cwd") {
       const promptId = pendingPromptId;
       pendingPromptId = null;
@@ -1001,13 +1054,14 @@ function setupPromptHud(terminal: Terminal): void {
       finalizePromptHud();
       oscProgressRunning = false;
       clearTitleProgress();
+      const directoryChanged = currentCwd !== value;
       currentCwd = value;
       activeHud = promptId === null ? null : createPromptHud(value, promptId);
-      inputBuffer = "";
-      inEscapeSequence = false;
+      clearTrackedCommand();
       acceptingShellCommand = true;
       updateWindowTitle();
       runPendingStartupCommand(terminal);
+      if (directoryChanged) warmCurrentDirectory(terminal);
     }
     return true;
   });
@@ -1040,7 +1094,6 @@ function createPromptHud(cwd: string, promptId: string): PromptHud {
   }
   renderPromptHud(hud);
   void loadGitContext(hud);
-  revealTerminal();
   return hud;
 }
 
@@ -1165,8 +1218,38 @@ function formatCommandTime(hud: PromptHud): string | null {
   return minutes > 0 ? `${minutes}m and ${seconds % 60}s` : `(${seconds}s and ${elapsed % 1_000}ms)`;
 }
 
+function clearTrackedCommand(): void {
+  inputBuffer = "";
+  inEscapeSequence = false;
+  pendingCloneCommand = null;
+  runningCloneCommand = null;
+  replayableCommandInput = true;
+}
+
+function commandForClone(command: string): string | null {
+  if (!replayableCommandInput || !command.trim() || terminalInputEncoder.encode(command).byteLength > 32_768) {
+    return null;
+  }
+  // Bash history expansion would use a different history in the new session.
+  if ((shellConfirmsExecution || shellName.toLowerCase() === "bash")
+    && (command.includes("!") || command.trimStart().startsWith("^"))) return null;
+  return command;
+}
+
 function trackCommand(data: string): string | null {
+  const pasteStart = "\x1b[200~";
+  const pasteEnd = "\x1b[201~";
+  if (data.startsWith(pasteStart) && data.endsWith(pasteEnd)) {
+    data = data.slice(pasteStart.length, -pasteEnd.length);
+    if (/[\x00-\x1f\x7f-\x9f]/u.test(data)) {
+      replayableCommandInput = false;
+      return null;
+    }
+  }
+
+  let offset = 0;
   for (const character of data) {
+    offset += character.length;
     if (inEscapeSequence) {
       if (character === "\x7f") {
         inputBuffer = inputBuffer.trimEnd().replace(/\S+$/, "");
@@ -1177,18 +1260,24 @@ function trackCommand(data: string): string | null {
       continue;
     }
     if (character === "\x1b") {
+      // Readline history and cursor editing can change the line unseen by xterm.
+      replayableCommandInput = false;
       inEscapeSequence = true;
     } else if (character === "\r" || character === "\n") {
-      const command = inputBuffer.trim();
-      if (command) lastCommand = command;
+      if (offset !== data.length) replayableCommandInput = false;
+      const command = inputBuffer;
+      if (command.trim()) lastCommand = command.trim();
       inputBuffer = "";
       return command;
     } else if (character === "\x03" || character === "\x15") {
       inputBuffer = "";
     } else if (character === "\x7f" || character === "\b") {
-      inputBuffer = inputBuffer.slice(0, -1);
+      inputBuffer = inputBuffer.replace(/.$/u, "");
     } else if (character >= " " || character === "\t") {
       inputBuffer += character;
+      if (character === "\t" || /[\x80-\x9f]/u.test(character)) replayableCommandInput = false;
+    } else {
+      replayableCommandInput = false;
     }
   }
   return null;
@@ -1345,6 +1434,10 @@ function menuItems(menuName: string, config: AppConfig): MenuItem[] {
       const selectedTheme = configuredTheme(config.theme);
       return [
         { label: "Options JSON", action: "open-config" },
+        {
+          label: terminalHeating ? "Disable Terminal Heating" : "Enable Terminal Heating",
+          action: "toggle-terminal-heating",
+        },
         { separator: true },
         { label: "Themes", heading: true },
         ...builtinThemes.map((theme) => ({
@@ -1458,6 +1551,9 @@ async function runMenuAction(
       return;
     case "open-config":
       await invoke("open_config");
+      return;
+    case "toggle-terminal-heating":
+      await invoke("set_terminal_heating", { enabled: !terminalHeating });
       return;
     case "center-window":
     case "restore-window":
@@ -2128,6 +2224,37 @@ function openMenu(
   menuPopup.hidden = false;
 }
 
+function onTitlebarMouseDown(event: MouseEvent): void {
+  if (event.buttons !== 1) return;
+  if (event.target instanceof Element && event.target.closest("button")) return;
+
+  if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
+    event.preventDefault();
+    if (!currentCwd) {
+      showError("Could not clone the window before detecting the current directory.");
+      return;
+    }
+
+    void invoke("new_window", {
+      inheritedDirectory: currentCwd,
+      inheritedCommand: activeSessionId === null ? undefined : runningCloneCommand ?? undefined,
+      dragPosition: { x: event.screenX, y: event.screenY },
+    }).catch((error: unknown) => {
+      showError(`Could not clone the window: ${String(error)}`);
+    });
+    return;
+  }
+
+  if (event.detail === 2) {
+    void appWindow.toggleMaximize();
+    return;
+  }
+
+  void appWindow.startDragging().catch((error: unknown) => {
+    showError(`Could not move the window: ${String(error)}`);
+  });
+}
+
 function setupTitlebar(
   terminal: Terminal,
   config: AppConfig,
@@ -2145,35 +2272,7 @@ function setupTitlebar(
   const maximize = requiredElement("#window-maximize");
   const close = requiredElement("#window-close");
 
-  titlebar.addEventListener("mousedown", (event) => {
-    if (event.buttons !== 1) return;
-    if (event.target instanceof Element && event.target.closest("button")) return;
-
-    if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey) {
-      event.preventDefault();
-      if (!currentCwd) {
-        showError("Could not clone the window before detecting the current directory.");
-        return;
-      }
-
-      void invoke("new_window", {
-        inheritedDirectory: currentCwd,
-        dragPosition: { x: event.screenX, y: event.screenY },
-      }).catch((error: unknown) => {
-        showError(`Could not clone the window: ${String(error)}`);
-      });
-      return;
-    }
-
-    if (event.detail === 2) {
-      void appWindow.toggleMaximize();
-      return;
-    }
-
-    void appWindow.startDragging().catch((error: unknown) => {
-      showError(`Could not move the window: ${String(error)}`);
-    });
-  });
+  titlebar.addEventListener("mousedown", onTitlebarMouseDown);
 
   const closeTitlebarMenu = (): void => {
     const titleWasHidden = titlebarTitle.hidden;
@@ -2328,6 +2427,7 @@ async function bootstrap(): Promise<void> {
   await Promise.all([setupCloseAfterCursorSave(), setupTerminalSessionEvents()]);
   setupLoadingScreenDragging();
   const config = await invoke<AppConfig>("get_config");
+  terminalHeating = config.terminalHeating;
   shellName = configuredShellName(config.shell);
   applyUiTheme(config.uiThemeName);
   const { terminal, fitAddon, liquidCursor, inputShadow } = createTerminal(config);
@@ -2337,19 +2437,19 @@ async function bootstrap(): Promise<void> {
 
   setupTerminal(terminal, fitAddon, liquidCursor, inputShadow, terminalMotion);
   const restoreTerminalFocus = setupTitlebar(terminal, config, liquidCursor, inputShadow);
-  await setupWindowFocus(restoreTerminalFocus);
+  await Promise.all([
+    setupWindowFocus(() => {
+      restoreTerminalFocus();
+      warmCurrentDirectory(terminal);
+    }),
+    listen<boolean>("terminal-heating-changed", ({ payload: enabled }) => {
+      terminalHeating = enabled;
+      if (enabled) warmCurrentDirectory(terminal);
+    }),
+  ]);
 
-  // The shell prompt is customized at startup and can redraw several times.
-  // Keep it behind the loading screen until its first HUD arrives.
-  const minimumLoadingDelay = new Promise<void>((resolve) => window.setTimeout(resolve, 1_500));
-  window.setTimeout(() => {
-    if (!waitingForResetHud) revealTerminal();
-  }, 3_000);
-
-  await connectTerminal(terminal, inputShadow);
-  await minimumLoadingDelay;
-  dismissLoadingScreen();
   clearError();
+  await connectTerminal(terminal, inputShadow);
 }
 
 window.addEventListener("contextmenu", (event) => {
@@ -2364,6 +2464,5 @@ window.addEventListener("beforeunload", () => {
 
 void bootstrap().catch((error: unknown) => {
   revealTerminal();
-  dismissLoadingScreen();
   showError(`Could not start the terminal: ${String(error)}`);
 });

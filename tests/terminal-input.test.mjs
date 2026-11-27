@@ -12,12 +12,25 @@ const { outputText } = ts.transpileModule(source, {
 });
 
 // Register the real xterm handlers against a stubbed IPC bridge and minimal DOM.
-function fixture() {
+function fixture({ heated = false, startupCommand } = {}) {
   const order = [];
   const writes = [];
   const events = new Map();
+  const osc = new Map();
+  const clonedWindows = [];
   const error = { hidden: true };
-  const container = { clientWidth: 800, clientHeight: 600 };
+  const classes = () => {
+    const values = new Set();
+    return {
+      add(...names) { names.forEach((name) => values.add(name)); },
+      remove(...names) { names.forEach((name) => values.delete(name)); },
+      contains(name) { return values.has(name); },
+    };
+  };
+  const container = { clientWidth: 800, clientHeight: 600, classList: classes() };
+  const loadingScreen = { hidden: true, classList: classes(), addEventListener() {}, remove() { this.removed = true; } };
+  let output;
+  let finishWrite;
   const fits = [];
   const timers = new Map();
   let now = 0;
@@ -30,8 +43,11 @@ function fixture() {
   let sessionId = 0;
   const terminal = {
     cols: 80, rows: 24,
-    parser: { registerOscHandler() {} },
-    onTitleChange() {}, onResize() {}, attachCustomKeyEventHandler() {}, focus() {},
+    element: { querySelector() { return { append() {} }; } },
+    parser: { registerOscHandler(id, callback) { osc.set(id, callback); } },
+    onTitleChange() {}, onResize() {}, onRender() {}, onScroll() {}, attachCustomKeyEventHandler() {}, focus() {},
+    input(data) { this.data(data); },
+    write(_data, callback) { finishWrite = callback; },
     onData(handler) { this.data = handler; },
     onBinary(handler) { this.binary = handler; },
   };
@@ -41,7 +57,8 @@ function fixture() {
   };
   const scope = createContext({
     exports: {}, TextEncoder, terminal, hud,
-    inputShadow: { show() { order.push("shadow"); } },
+    Element: class {},
+    inputShadow: { show() { order.push("shadow"); }, currentRevision() { return 0; }, clearIfRevision() {} },
     liquidCursor: { pulseTyping() { order.push("cursor"); } },
     terminalMotion: { pulseTyping() { order.push("motion"); } },
     fitAddon: { fit() { fits.push([now, container.clientWidth, container.clientHeight]); } },
@@ -53,8 +70,12 @@ function fixture() {
     }),
     document: {
       documentElement: { dataset: {} },
-      querySelector: (selector) => selector === "#terminal-error" ? error : selector === "#terminal-container" ? container : {
-        classList: { add() {}, remove() {} }, addEventListener() {},
+      createElement() { return { setAttribute() {} }; },
+      querySelector(selector) {
+        if (selector === "#terminal-error") return error;
+        if (selector === "#terminal-container") return container;
+        if (selector === "#loading-screen") return loadingScreen;
+        return { classList: classes(), addEventListener() {} };
       },
     },
     require(name) {
@@ -63,7 +84,14 @@ function fixture() {
           Channel: class {},
           invoke(command, bytes) {
             if (command === "get_config") return new Promise(() => {}); // Pause unrelated app bootstrap.
-            if (command === "start_terminal") return Promise.resolve({ sessionId: ++sessionId, outputMode: "channel" });
+            if (command === "start_terminal") {
+              output = bytes.output;
+              return Promise.resolve({ sessionId: ++sessionId, outputMode: "channel", heated, startupCommand });
+            }
+            if (command === "new_window") {
+              clonedWindows.push(JSON.parse(JSON.stringify(bytes)));
+              return Promise.resolve();
+            }
             assert.equal(command, "write_terminal");
             assert.equal(Object.prototype.toString.call(bytes), "[object ArrayBuffer]");
             order.push("write");
@@ -84,6 +112,18 @@ function fixture() {
   return {
     terminal, order, writes, error, hud,
     container, fits, resize: () => resize(),
+    loadingScreen,
+    clonedWindows,
+    shellContext: (payload) => osc.get(7777)(payload),
+    altDrag: () => runInContext(
+      "onTitlebarMouseDown({ buttons: 1, altKey: true, screenX: 120, screenY: 40, preventDefault() {} })",
+      scope,
+    ),
+    receivePrompt() {
+      output.onmessage(new ArrayBuffer(1));
+      runInContext('currentCwd = "/workspace"', scope); // The OSC handler runs during xterm.write.
+    },
+    finishWrite: () => finishWrite(),
     advance(ms) {
       const target = now + ms;
       while (true) {
@@ -181,4 +221,91 @@ test("resize fits immediately, throttles continuous events and applies the final
   f.container.clientWidth = 1000;
   f.resize();
   assert.deepEqual(f.fits[3], [450, 1000, 600]);
+});
+
+test("a heated terminal never shows the loading screen and reveals on the xterm write callback", async () => {
+  const html = readFileSync(new URL("../index.html", import.meta.url), "utf8");
+  assert.match(html, /<div id="loading-screen"[^>]*\shidden(?:\s|>)/);
+  const f = fixture({ heated: true });
+  await f.connect();
+  assert.equal(f.loadingScreen.hidden, true);
+  assert.equal(f.container.classList.contains("terminal-revealed"), false);
+  f.receivePrompt();
+  assert.equal(f.container.classList.contains("terminal-revealed"), false);
+  assert.equal(f.loadingScreen.hidden, true);
+  f.finishWrite();
+  assert.equal(f.container.classList.contains("terminal-revealed"), true);
+  assert.equal(f.container.classList.contains("terminal-reveal-instant"), true);
+  assert.equal(f.loadingScreen.removed, true);
+});
+
+test("a terminal that does not emit a Pnex prompt still reveals on fallback", async () => {
+  const f = fixture();
+  await f.connect();
+  assert.equal(f.loadingScreen.hidden, false);
+  f.advance(2_999);
+  assert.equal(f.container.classList.contains("terminal-revealed"), false);
+  f.advance(1);
+  assert.equal(f.container.classList.contains("terminal-revealed"), true);
+  assert.equal(f.loadingScreen.classList.contains("loading-screen-dismissed"), true);
+});
+
+test("Alt+drag inherits only the running shell command, not TUI input or the last finished command", async () => {
+  const f = fixture();
+  await f.connect();
+  f.shellContext("exec=enabled");
+  f.shellContext("cwd=/workspace");
+  f.terminal.data("\x1b[200~pi --continue\x1b[201~");
+  f.terminal.data("\r");
+  f.altDrag();
+  assert.equal(f.clonedWindows.at(-1).inheritedCommand, undefined);
+
+  f.shellContext("exec=start");
+  f.terminal.data("/inside-the-tui\r");
+  f.altDrag();
+  assert.deepEqual(f.clonedWindows.at(-1), {
+    inheritedDirectory: "/workspace",
+    inheritedCommand: "pi --continue",
+    dragPosition: { x: 120, y: 40 },
+  });
+
+  f.shellContext("cwd=/workspace");
+  f.altDrag();
+  assert.equal(f.clonedWindows.at(-1).inheritedCommand, undefined);
+});
+
+test("Alt+drag does not guess at commands supplied by history or Bash continuation", async () => {
+  const f = fixture();
+  await f.connect();
+  f.shellContext("exec=enabled");
+  f.shellContext("cwd=/workspace");
+  f.terminal.data("pi");
+  f.terminal.data("\x1b[A\r");
+  f.shellContext("exec=start");
+  f.altDrag();
+  assert.equal(f.clonedWindows.at(-1).inheritedCommand, undefined);
+
+  f.shellContext("cwd=/workspace");
+  f.terminal.data("!!\r");
+  f.shellContext("exec=start");
+  f.altDrag();
+  assert.equal(f.clonedWindows.at(-1).inheritedCommand, undefined);
+
+  f.shellContext("cwd=/workspace");
+  f.terminal.data('printf "%s\r');
+  f.terminal.data('completed"\r');
+  f.shellContext("exec=start");
+  f.altDrag();
+  assert.equal(f.clonedWindows.at(-1).inheritedCommand, undefined);
+});
+
+test("a clone starts its inherited command exactly once after the prompt, warm or cold", async () => {
+  for (const heated of [false, true]) {
+    const f = fixture({ heated, startupCommand: "pi --continue" });
+    await f.connect();
+    assert.deepEqual(f.payloads(), []);
+    f.shellContext("cwd=/workspace");
+    f.shellContext("cwd=/workspace");
+    assert.deepEqual(f.payloads(), [[...Buffer.from("pi --continue\r")]]);
+  }
 });
