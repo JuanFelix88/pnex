@@ -18,7 +18,8 @@ import {
 import { notify as sendSystemNotification } from "./notifications";
 import { prepareSharedTerminalOutput, type SharedTerminalOutput } from "./terminal-output";
 import { TerminalMotion, configuredTerminalMotionSettings, createHudMotionGlow, type TerminalMotionSettings } from "./terminal-motion";
-import { builtinThemes, type TerminalTheme } from "./themes";
+import { themeAppearance, type ThemeAppearance } from "./theme-appearance";
+import { builtinThemes, configuredTheme, type TerminalTheme } from "./themes";
 import "./styles.css";
 
 interface AppConfig {
@@ -33,6 +34,7 @@ interface AppConfig {
   headerLoading?: Partial<HeaderLoadingSettings>;
   terminalMotion?: Partial<TerminalMotionSettings>;
   keyboardFeedback?: Partial<KeyboardFeedbackSettings>;
+  terminalTexture?: Partial<TerminalTextureSettings>;
   terminalHeating: boolean;
 }
 
@@ -62,6 +64,16 @@ interface TerminalMotionConfigChanged {
 interface KeyboardFeedbackConfigChanged {
   sourceWindow: string;
   keyboardFeedback: KeyboardFeedbackSettings;
+}
+
+interface TerminalTextureSettings {
+  enabled: boolean;
+  intensity: number;
+}
+
+interface TerminalTextureConfigChanged {
+  sourceWindow: string;
+  terminalTexture: TerminalTextureSettings;
 }
 
 interface TerminalSize {
@@ -108,6 +120,7 @@ type MenuAction =
   | "open-liquid-cursor"
   | "open-header-loading"
   | "open-terminal-motion"
+  | "open-terminal-texture"
   | "open-keyboard-feedback"
   | "toggle-devtools"
   | "about";
@@ -174,6 +187,7 @@ let liquidCursorSaveQueue = Promise.resolve();
 let headerLoadingSaveQueue = Promise.resolve();
 let terminalMotionSaveQueue = Promise.resolve();
 let keyboardFeedbackSaveQueue = Promise.resolve();
+let terminalTextureSaveQueue = Promise.resolve();
 let closingAfterCursorSave = false;
 let terminalConnectionVersion = 0;
 let resetSessionPromise: Promise<void> | null = null;
@@ -385,23 +399,27 @@ function createTerminal(config: AppConfig): {
   inputShadow: InputShadow;
 } {
   const theme = configuredTheme(config.theme);
+  const appearance = themeAppearance(theme);
   const cursorAnimation = configuredCursorAnimation(config.cursorAnimation);
   const liquidCursorSettings = configuredLiquidCursorSettings(config.liquidCursor);
   config.cursorAnimation = cursorAnimation;
   config.liquidCursor = liquidCursorSettings;
-  applyTheme(theme);
+  applyTheme(theme, appearance);
   document.documentElement.style.setProperty("--terminal-font-family", config.fontFamily);
   document.documentElement.style.setProperty("--terminal-font-size", `${config.fontSize}px`);
   const terminal = new Terminal({
     allowProposedApi: true,
-    allowTransparency: true,
+    // The opaque window needs no background transparency; xterm's transparent
+    // WebGL atlas thins glyphs even on solid light backgrounds (xterm.js #4212).
+    allowTransparency: false,
     cursorBlink: cursorAnimation === "disabled",
     cursorInactiveStyle: cursorAnimation === "disabled" ? "outline" : "none",
     cursorStyle: "block",
     fontFamily: config.fontFamily,
     fontSize: config.fontSize,
     scrollback: 2_000,
-    theme: toXtermTheme(theme, cursorAnimation),
+    minimumContrastRatio: appearance.minimumContrastRatio,
+    theme: toXtermTheme(theme, cursorAnimation, appearance),
   });
   const fitAddon = new FitAddon();
 
@@ -415,8 +433,8 @@ function createTerminal(config: AppConfig): {
   const liquidCursor = new LiquidCursor(
     terminal,
     cursorAnimation,
-    theme.cursor,
-    theme.brightBlue,
+    appearance.liquidCursor,
+    appearance.liquidPulse,
     liquidCursorSettings,
   );
   const inputShadow = new InputShadow(terminal, liquidCursorSettings);
@@ -578,16 +596,6 @@ function loadWebglRenderer(terminal: Terminal): void {
   }
 }
 
-function configuredTheme(value: unknown): TerminalTheme {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return builtinThemes[0];
-  }
-
-  const stringEntries = Object.entries(value).filter(
-    (entry): entry is [string, string] => typeof entry[1] === "string",
-  );
-  return { ...builtinThemes[0], ...Object.fromEntries(stringEntries) };
-}
 
 function configuredCursorAnimation(value?: CursorAnimation): CursorAnimation {
   return value === "disabled" ? "disabled" : "liquid";
@@ -647,14 +655,18 @@ function configuredLiquidCursorSettings(
   };
 }
 
-function toXtermTheme(theme: TerminalTheme, cursorAnimation: CursorAnimation) {
+function toXtermTheme(theme: TerminalTheme, cursorAnimation: CursorAnimation, appearance: ThemeAppearance) {
   const liquid = cursorAnimation === "liquid";
+  const light = theme.mode === "light";
   return {
     background: theme.background,
     foreground: theme.foreground,
-    cursor: liquid ? "rgba(0, 0, 0, 0)" : theme.cursor,
-    cursorAccent: liquid ? "rgba(0, 0, 0, 0)" : theme.cursorAccent,
+    cursor: liquid ? "rgba(0, 0, 0, 0)" : appearance.uiColors.cursor,
+    cursorAccent: liquid ? "rgba(0, 0, 0, 0)" : light ? theme.background : theme.cursorAccent,
     selectionBackground: theme.selection,
+    scrollbarSliderBackground: light ? appearance.uiColors.border : undefined,
+    scrollbarSliderHoverBackground: light ? appearance.uiColors.muted : undefined,
+    scrollbarSliderActiveBackground: light ? appearance.uiColors.foreground : undefined,
     black: theme.black,
     red: theme.red,
     green: theme.green,
@@ -674,20 +686,16 @@ function toXtermTheme(theme: TerminalTheme, cursorAnimation: CursorAnimation) {
   };
 }
 
-function applyTheme(theme: TerminalTheme): void {
-  const root = document.documentElement.style;
-  root.setProperty("--terminal-background", theme.background);
-  root.setProperty("--terminal-foreground", theme.foreground);
-  root.setProperty("--terminal-border", theme.brightBlack);
-  root.setProperty("--terminal-menu", theme.background);
-  root.setProperty("--terminal-red", theme.brightRed);
-  root.setProperty("--terminal-green", theme.brightGreen);
-  root.setProperty("--terminal-yellow", theme.yellow);
-  root.setProperty("--terminal-cyan", theme.cyan);
-  root.setProperty("--terminal-blue", theme.blue);
-  root.setProperty("--terminal-white", theme.white);
-  root.setProperty("--terminal-cursor", theme.cursor);
-  root.setProperty("--terminal-selection", theme.selection);
+function applyTheme(theme: TerminalTheme, appearance: ThemeAppearance): void {
+  const root = document.documentElement;
+  root.dataset.terminalMode = theme.mode;
+  root.style.setProperty("--terminal-background", theme.background);
+  root.style.setProperty("--terminal-menu", theme.background);
+  root.style.setProperty("--terminal-selection", theme.selection);
+  root.style.setProperty("--terminal-white", theme.white);
+  for (const [name, color] of Object.entries(appearance.uiColors)) {
+    root.style.setProperty(`--terminal-${name}`, color);
+  }
 }
 
 function currentSize(terminal: Terminal): TerminalSize {
@@ -1439,17 +1447,10 @@ function menuItems(menuName: string, config: AppConfig): MenuItem[] {
           action: "toggle-terminal-heating",
         },
         { separator: true },
-        { label: "Themes", heading: true },
-        ...builtinThemes.map((theme) => ({
-          label: theme.name,
-          action: "set-theme" as const,
-          theme,
-          checked: theme.name === selectedTheme.name,
-        })),
-        { separator: true },
         { label: "Liquid Cursor", action: "open-liquid-cursor", opensView: true },
         { label: "Header Loading", action: "open-header-loading", opensView: true },
         { label: "Terminal Motion", action: "open-terminal-motion", opensView: true },
+        { label: "Terminal Texture", action: "open-terminal-texture", opensView: true },
         { label: "Keyboard Feedback", action: "open-keyboard-feedback", opensView: true },
         { separator: true },
         { label: "UI Themes", heading: true },
@@ -1459,6 +1460,16 @@ function menuItems(menuName: string, config: AppConfig): MenuItem[] {
           uiThemeName: "Default Theme",
           checked: (config.uiThemeName ?? "Default Theme") === "Default Theme",
         },
+        { separator: true },
+        ...(["dark", "light"] as const).flatMap((mode): MenuItem[] => [
+          { label: mode === "dark" ? "Dark Themes" : "Light Themes", heading: true },
+          ...builtinThemes.filter((theme) => theme.mode === mode).map((theme): MenuItem => ({
+            label: theme.name,
+            action: "set-theme",
+            theme,
+            checked: theme.name === selectedTheme.name,
+          })),
+        ]),
       ];
     }
     case "edit":
@@ -1569,14 +1580,17 @@ async function runMenuAction(
     case "select-all":
       terminal.selectAll();
       return;
-    case "set-theme":
+    case "set-theme": {
       if (!theme) return;
       config.theme = theme;
-      terminal.options.theme = toXtermTheme(theme, configuredCursorAnimation(config.cursorAnimation));
-      liquidCursor.setColors(theme.cursor, theme.brightBlue);
-      applyTheme(theme);
+      const appearance = themeAppearance(theme);
+      applyTheme(theme, appearance);
+      terminal.options.minimumContrastRatio = appearance.minimumContrastRatio;
+      terminal.options.theme = toXtermTheme(theme, configuredCursorAnimation(config.cursorAnimation), appearance);
+      liquidCursor.setColors(appearance.liquidCursor, appearance.liquidPulse);
       await invoke("save_config", { config });
       return;
+    }
     case "set-ui-theme":
       config.uiThemeName = uiThemeName ?? "Default Theme";
       applyUiTheme(config.uiThemeName);
@@ -1594,6 +1608,14 @@ async function runMenuAction(
       panel.hidden = false;
       positionSettingsPanel(panel);
       requiredElement("#terminal-motion-enabled").focus();
+      return;
+    }
+    case "open-terminal-texture": {
+      closeSettingsPanels();
+      const panel = requiredElement("#terminal-texture-panel");
+      panel.hidden = false;
+      positionSettingsPanel(panel);
+      requiredElement("#terminal-texture-enabled").focus();
       return;
     }
     case "open-keyboard-feedback": {
@@ -1622,7 +1644,8 @@ function applyCursorAnimation(
   liquidCursor.setMode(animation);
   terminal.options.cursorBlink = animation === "disabled";
   terminal.options.cursorInactiveStyle = animation === "disabled" ? "outline" : "none";
-  terminal.options.theme = toXtermTheme(configuredTheme(config.theme), animation);
+  const theme = configuredTheme(config.theme);
+  terminal.options.theme = toXtermTheme(theme, animation, themeAppearance(theme));
 }
 
 function positionSettingsPanel(panel: HTMLElement): void {
@@ -1840,6 +1863,71 @@ function setupTerminalMotionPanel(terminal: Terminal, config: AppConfig, motion:
   }).catch((error: unknown) => console.warn("Could not synchronize Terminal Motion settings.", error));
 }
 
+function setupTerminalTexturePanel(terminal: Terminal, config: AppConfig): void {
+  const panel = requiredElement("#terminal-texture-panel");
+  const enabled = requiredElement<HTMLInputElement>("#terminal-texture-enabled");
+  const intensity = requiredElement<HTMLInputElement>("#terminal-texture-intensity");
+  const value = requiredElement("#terminal-texture-value");
+  let revision = 0;
+
+  const preview = (): void => {
+    const opacity = `${intensity.value}%`;
+    value.textContent = opacity;
+    terminalContainer.style.setProperty("--terminal-texture-opacity", opacity);
+    terminalContainer.toggleAttribute("data-terminal-texture", enabled.checked);
+  };
+  const synchronize = (settings?: Partial<TerminalTextureSettings>): void => {
+    revision++;
+    enabled.checked = settings?.enabled ?? true;
+    intensity.value = String(settings?.intensity ?? 6);
+    preview();
+  };
+  const save = (): void => {
+    const terminalTexture = { enabled: enabled.checked, intensity: intensity.valueAsNumber };
+    config.terminalTexture = terminalTexture;
+    const pending = terminalTextureSaveQueue.catch(() => undefined)
+      .then(() => invoke<void>("save_terminal_texture", { terminalTexture }));
+    terminalTextureSaveQueue = pending;
+    void pending.catch((error: unknown) => showError(`Could not save Terminal Texture settings: ${String(error)}`));
+  };
+  const hide = (focus: boolean): void => {
+    panel.hidden = true;
+    if (focus) terminal.focus();
+  };
+  const previewChange = (): void => {
+    revision++;
+    preview();
+  };
+
+  synchronize(config.terminalTexture);
+  enabled.addEventListener("change", () => {
+    previewChange();
+    save();
+  });
+  intensity.addEventListener("input", previewChange);
+  intensity.addEventListener("change", save);
+  requiredElement("#terminal-texture-reset").addEventListener("click", () => {
+    synchronize();
+    save();
+  });
+  requiredElement("#terminal-texture-close").addEventListener("click", () => hide(true));
+  panel.addEventListener("click", (event) => event.stopPropagation());
+  document.addEventListener("click", (event) => {
+    if (!panel.hidden && event.target instanceof Node && !menuPopup.contains(event.target)) hide(false);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !panel.hidden) hide(true);
+  });
+  window.addEventListener("resize", () => { if (!panel.hidden) positionSettingsPanel(panel); });
+
+  void listen<TerminalTextureConfigChanged>("terminal-texture-config-changed", ({ payload }) => {
+    if (payload.sourceWindow !== appWindow.label) synchronize(payload.terminalTexture);
+  }).then(async () => {
+    const initialRevision = revision;
+    const latest = await invoke<AppConfig>("get_config");
+    if (revision === initialRevision) synchronize(latest.terminalTexture);
+  }).catch((error: unknown) => console.warn("Could not synchronize Terminal Texture settings.", error));
+}
 function setupKeyboardFeedbackPanel(terminal: Terminal, config: AppConfig): void {
   const feedback = new KeyboardFeedback(terminalContainer, requiredElement("#keyboard-feedback"));
   const panel = requiredElement("#keyboard-feedback-panel");
@@ -2179,7 +2267,8 @@ function openMenu(
     button.className = "menu-item";
     button.type = "button";
     button.disabled = item.disabled ?? false;
-    button.setAttribute("role", "menuitem");
+    button.setAttribute("role", item.theme ? "menuitemradio" : "menuitem");
+    if (item.theme) button.setAttribute("aria-checked", String(item.checked));
     button.textContent = item.checked ? `✓ ${item.label}` : item.label;
     if (item.opensView) {
       const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
@@ -2406,7 +2495,7 @@ async function setupCloseAfterCursorSave(): Promise<void> {
       event.preventDefault();
       if (closingAfterCursorSave) return;
       closingAfterCursorSave = true;
-      void Promise.all([liquidCursorSaveQueue, headerLoadingSaveQueue, terminalMotionSaveQueue, keyboardFeedbackSaveQueue])
+      void Promise.all([liquidCursorSaveQueue, headerLoadingSaveQueue, terminalMotionSaveQueue, keyboardFeedbackSaveQueue, terminalTextureSaveQueue])
         .then(() => appWindow.destroy())
         .catch((error: unknown) => {
           closingAfterCursorSave = false;
@@ -2414,7 +2503,7 @@ async function setupCloseAfterCursorSave(): Promise<void> {
         });
     }),
     listen("app-close-requested", () => {
-      void Promise.all([liquidCursorSaveQueue, headerLoadingSaveQueue, terminalMotionSaveQueue, keyboardFeedbackSaveQueue])
+      void Promise.all([liquidCursorSaveQueue, headerLoadingSaveQueue, terminalMotionSaveQueue, keyboardFeedbackSaveQueue, terminalTextureSaveQueue])
         .then(() => invoke("confirm_app_close"))
         .catch((error: unknown) => {
           showError(`Could not close the app: ${String(error)}`);
@@ -2434,6 +2523,7 @@ async function bootstrap(): Promise<void> {
   const terminalMotion = new TerminalMotion(terminal, config.terminalMotion);
   setupTerminalMotionPanel(terminal, config, terminalMotion);
   setupKeyboardFeedbackPanel(terminal, config);
+  setupTerminalTexturePanel(terminal, config);
 
   setupTerminal(terminal, fitAddon, liquidCursor, inputShadow, terminalMotion);
   const restoreTerminalFocus = setupTitlebar(terminal, config, liquidCursor, inputShadow);

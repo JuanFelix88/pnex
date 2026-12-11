@@ -5,7 +5,7 @@ mod terminal_output;
 
 use config::{
     AppConfig, ConfigStore, CursorAnimation, HeaderLoadingSettings, KeyboardFeedbackSettings,
-    LiquidCursorSettings, TerminalMotionSettings,
+    LiquidCursorSettings, TerminalMotionSettings, TerminalTextureSettings,
 };
 use notification::{Notification, NotificationSystem};
 use pty::{resolve_start_directory, PtyState, TerminalSize, TerminalStarted};
@@ -196,6 +196,31 @@ fn save_keyboard_feedback(
         KeyboardFeedbackConfigChanged {
             source_window: window.label().to_owned(),
             keyboard_feedback,
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TerminalTextureConfigChanged {
+    source_window: String,
+    terminal_texture: TerminalTextureSettings,
+}
+
+#[tauri::command]
+fn save_terminal_texture(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, ConfigStore>,
+    terminal_texture: TerminalTextureSettings,
+) -> Result<(), String> {
+    state.save_terminal_texture(terminal_texture.clone())?;
+    app.emit(
+        "terminal-texture-config-changed",
+        TerminalTextureConfigChanged {
+            source_window: window.label().to_owned(),
+            terminal_texture,
         },
     )
     .map_err(|error| error.to_string())
@@ -824,6 +849,7 @@ pub fn run() {
             save_header_loading,
             save_terminal_motion,
             save_keyboard_feedback,
+            save_terminal_texture,
             set_window_loading,
             open_config,
             show_notification,

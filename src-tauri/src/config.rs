@@ -124,6 +124,22 @@ impl Default for KeyboardFeedbackSettings {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TerminalTextureSettings {
+    pub enabled: bool,
+    pub intensity: u8,
+}
+
+impl Default for TerminalTextureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            intensity: 6,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -137,6 +153,7 @@ pub struct AppConfig {
     pub header_loading: HeaderLoadingSettings,
     pub terminal_motion: TerminalMotionSettings,
     pub keyboard_feedback: KeyboardFeedbackSettings,
+    pub terminal_texture: TerminalTextureSettings,
     pub terminal_heating: bool,
     #[serde(flatten)]
     extra: BTreeMap<String, Value>,
@@ -155,6 +172,7 @@ impl Default for AppConfig {
             header_loading: HeaderLoadingSettings::default(),
             terminal_motion: TerminalMotionSettings::default(),
             keyboard_feedback: KeyboardFeedbackSettings::default(),
+            terminal_texture: TerminalTextureSettings::default(),
             terminal_heating: true,
             extra: BTreeMap::new(),
         }
@@ -301,6 +319,7 @@ impl ConfigStore {
         config.header_loading = current.header_loading.clone();
         config.terminal_motion = current.terminal_motion.clone();
         config.keyboard_feedback = current.keyboard_feedback.clone();
+        config.terminal_texture = current.terminal_texture.clone();
         config.terminal_heating = current.terminal_heating;
         validate(&config)?;
         persist(&self.path, &config)?;
@@ -353,6 +372,19 @@ impl ConfigStore {
         let mut current = self.config.lock().map_err(lock_error)?;
         let mut next = current.clone();
         next.keyboard_feedback = keyboard_feedback;
+        validate(&next)?;
+        persist(&self.path, &next)?;
+        *current = next;
+        Ok(())
+    }
+
+    pub fn save_terminal_texture(
+        &self,
+        terminal_texture: TerminalTextureSettings,
+    ) -> Result<(), String> {
+        let mut current = self.config.lock().map_err(lock_error)?;
+        let mut next = current.clone();
+        next.terminal_texture = terminal_texture;
         validate(&next)?;
         persist(&self.path, &next)?;
         *current = next;
@@ -425,6 +457,9 @@ fn validate(config: &AppConfig) -> Result<(), String> {
     }
     if config.terminal_motion.particle_count > 80 {
         return Err("terminalMotion.particleCount must be between 0 and 80.".to_owned());
+    }
+    if !(1..=12).contains(&config.terminal_texture.intensity) {
+        return Err("terminalTexture.intensity must be between 1 and 12.".to_owned());
     }
     let feedback = &config.keyboard_feedback;
     if !(1..=5).contains(&feedback.level) {
@@ -777,6 +812,43 @@ mod tests {
                 ..legacy.keyboard_feedback
             }
         );
+    }
+
+    #[test]
+    fn terminal_texture_defaults_to_enabled_and_preserves_dedicated_saves() {
+        use super::TerminalTextureSettings;
+
+        let directory = tempfile::tempdir().expect("config directory");
+        let store = ConfigStore::load(directory.path().to_owned()).expect("config store");
+        let stale = store.get().expect("legacy config");
+        assert_eq!(
+            stale.terminal_texture,
+            TerminalTextureSettings {
+                enabled: true,
+                intensity: 6
+            }
+        );
+        let partial: AppConfig = serde_json::from_str(r#"{"terminalTexture":{"enabled":false}}"#)
+            .expect("partial config");
+        assert_eq!(partial.terminal_texture.intensity, 6);
+        let settings = TerminalTextureSettings {
+            enabled: false,
+            intensity: 10,
+        };
+        store
+            .save_terminal_texture(settings.clone())
+            .expect("save texture");
+        for intensity in [0, 13] {
+            assert!(store
+                .save_terminal_texture(TerminalTextureSettings {
+                    enabled: true,
+                    intensity
+                })
+                .is_err());
+        }
+        store.save(stale).expect("save stale config");
+        let reloaded = ConfigStore::load(directory.path().to_owned()).expect("reload config");
+        assert_eq!(reloaded.get().expect("saved config").terminal_texture, settings);
     }
 
     #[test]

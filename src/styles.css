@@ -5,9 +5,18 @@
   --terminal-menu: #1e1e1e;
   --header-loading-color: var(--terminal-green);
   --header-loading-mask-opacity: 10%;
+  --titlebar-hover: #2b2b2b;
+  --selection-shimmer-ink: color-mix(in srgb, var(--terminal-selection) 45%, white);
+  color-scheme: dark;
   color: var(--terminal-foreground);
   background: var(--terminal-background);
   font-family: Consolas, "Courier New", monospace;
+}
+
+:root[data-terminal-mode="light"] {
+  --titlebar-hover: color-mix(in srgb, var(--terminal-foreground) 14%, transparent);
+  --selection-shimmer-ink: color-mix(in srgb, var(--terminal-selection) 65%, var(--terminal-foreground));
+  color-scheme: light;
 }
 
 * {
@@ -187,7 +196,7 @@ nav,
 
 .menu-trigger:hover,
 .menu-trigger:focus-visible {
-  background: #2b2b2b;
+  background: var(--titlebar-hover);
   outline: none;
 }
 
@@ -200,7 +209,7 @@ nav,
 
 .window-control:hover,
 .window-control:focus-visible {
-  background: #2b2b2b;
+  background: var(--titlebar-hover);
   outline: none;
 }
 
@@ -217,8 +226,31 @@ nav,
   contain: layout paint;
   overflow: hidden;
   padding: 8px 8px 5px;
+  background: var(--terminal-background);
   opacity: 0;
   transition: opacity 550ms ease;
+}
+
+/* Keep the DOM fallback on the same text rasterization path when toggling the blend layer. */
+#terminal-container:has(.xterm-rows) {
+  will-change: opacity;
+}
+/* Blend one tile over the rendered terminal so default and ANSI fills share the same grain. */
+#terminal-container[data-terminal-texture]::after {
+  position: absolute;
+  z-index: 4;
+  inset: 0;
+  background-image: url("./assets/terminal-grain.svg?no-inline");
+  mix-blend-mode: hard-light;
+  opacity: var(--terminal-texture-opacity);
+  pointer-events: none;
+  content: "";
+}
+
+@media (forced-colors: active) {
+  #terminal-container[data-terminal-texture]::after {
+    display: none;
+  }
 }
 
 #terminal-container.terminal-revealed {
@@ -322,7 +354,11 @@ nav,
 }
 
 .selection-shimmer-highlight {
-  stop-color: color-mix(in srgb, var(--terminal-selection) 45%, white);
+  stop-color: var(--selection-shimmer-ink);
+}
+
+:root[data-terminal-mode="light"] .selection-shimmer-highlight {
+  stop-opacity: 0.24;
 }
 
 .selection-shimmer-sweep {
@@ -368,7 +404,7 @@ nav,
   bottom: 0;
   left: -70%;
   width: 70%;
-  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--terminal-selection) 45%, white), transparent);
+  background: linear-gradient(90deg, transparent, var(--selection-shimmer-ink), transparent);
   opacity: 0.2;
   will-change: transform;
   animation: selection-shimmer-sweep 850ms linear infinite;
@@ -549,6 +585,10 @@ nav,
   font-size: 11px;
 }
 
+:root[data-terminal-mode="light"] .settings-panel :is(p, small) {
+  color: var(--terminal-muted);
+}
+
 .settings-panel p {
   margin-top: 3px;
 }
@@ -637,6 +677,10 @@ nav,
 
 .settings-switch input:checked + span::after {
   transform: translateX(16px);
+}
+
+:root[data-terminal-mode="light"] .settings-switch input:checked + span::after {
+  background: var(--terminal-background);
 }
 
 .settings-switch input:focus-visible + span {
@@ -803,6 +847,10 @@ nav,
   transition: opacity 140ms ease;
 }
 
+:root[data-terminal-mode="light"] .prompt-hud-glow {
+  opacity: calc(var(--terminal-hud-motion-intensity, 0.48) * 0.5);
+}
+
 .xterm-screen[data-terminal-motion="false"] .prompt-hud-glow {
   display: none;
 }
@@ -935,6 +983,15 @@ nav,
   opacity: 0.3;
   transform: translate(-3%, 2px);
   white-space: nowrap;
+}
+
+:root[data-terminal-mode="light"] .prompt-hud-frame {
+  opacity: 1;
+}
+
+:root[data-terminal-mode="light"] .prompt-hud-time {
+  color: var(--terminal-muted);
+  opacity: 1;
 }
 
 .prompt-hud-icon {

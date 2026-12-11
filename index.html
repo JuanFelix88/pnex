@@ -250,6 +250,29 @@
           <button id="keyboard-feedback-reset" class="settings-reset" type="button">Reset default values</button>
         </div>
       </section>
+      <section id="terminal-texture-panel" class="settings-panel" role="dialog" aria-modal="false" aria-labelledby="terminal-texture-title" hidden>
+        <div class="settings-panel-header">
+          <h2 id="terminal-texture-title">Terminal Texture</h2>
+          <button id="terminal-texture-close" class="settings-panel-close" type="button" aria-label="Close Terminal Texture settings">×</button>
+        </div>
+        <label class="settings-switch-row" for="terminal-texture-enabled">
+          <span>
+            <strong>Enable</strong>
+            <small>Fine grain on the terminal background</small>
+          </span>
+          <span class="settings-switch">
+            <input id="terminal-texture-enabled" type="checkbox" role="switch" checked />
+            <span aria-hidden="true"></span>
+          </span>
+        </label>
+        <div class="settings-slider-group">
+          <label class="settings-slider" for="terminal-texture-intensity">
+            <strong>Intensity <output id="terminal-texture-value" for="terminal-texture-intensity">6%</output></strong>
+            <input id="terminal-texture-intensity" type="range" min="1" max="12" step="1" value="6" aria-label="Intensity" />
+          </label>
+        </div>
+        <button id="terminal-texture-reset" class="settings-reset" type="button">Reset default values</button>
+      </section>
       <section id="terminal-container" aria-label="Interactive terminal">
         <div id="terminal"></div>
         <div id="keyboard-feedback" aria-hidden="true"></div>
