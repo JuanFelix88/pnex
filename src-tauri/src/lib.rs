@@ -900,9 +900,32 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("error while building pnex")
-        .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                let _ = app.state::<PtyState>().set_heating(false);
+        .run({
+            let exit_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut shutting_down = false;
+            move |app, event| {
+                if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                    if exit_ready.load(Ordering::Acquire) {
+                        return;
+                    }
+                    api.prevent_exit();
+                    if shutting_down {
+                        return;
+                    }
+                    shutting_down = true;
+                    let pty = app.state::<PtyState>().inner().clone();
+                    let app = app.clone();
+                    let exit_ready = exit_ready.clone();
+                    pty.begin_shutdown();
+                    std::thread::spawn(move || {
+                        // The last window must not wait forever for a stuck console.
+                        if !pty.wait_for_cleanup(std::time::Duration::from_secs(3)) {
+                            eprintln!("Timed out while closing terminal sessions.");
+                        }
+                        exit_ready.store(true, Ordering::Release);
+                        app.exit(code.unwrap_or(0));
+                    });
+                }
             }
         });
 }

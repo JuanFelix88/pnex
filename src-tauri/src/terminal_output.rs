@@ -303,6 +303,10 @@ impl SharedTerminalOutput {
         })
         .to_string();
         if let Err(error) = self.window.with_webview(move |webview| {
+            if output.closed.load(Ordering::Acquire) {
+                output.notification_queued.store(false, Ordering::Release);
+                return;
+            }
             let message = wide_string(&message);
             let result = unsafe {
                 webview.controller().CoreWebView2().and_then(|webview| {

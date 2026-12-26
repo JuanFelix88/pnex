@@ -7,9 +7,11 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
+    thread,
+    time::{Duration, Instant},
 };
 use tauri::{Emitter, EventTarget, WebviewWindow};
 
@@ -45,14 +47,53 @@ struct TerminalError {
     message: String,
 }
 
+#[derive(Clone, Default)]
+struct TerminalCleanup {
+    pending: Arc<AtomicUsize>,
+}
+
+impl TerminalCleanup {
+    fn spawn(&self, work: impl FnOnce() + Send + 'static) {
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        let task = CleanupTask(self.pending.clone());
+        thread::spawn(move || {
+            let _task = task;
+            work();
+        });
+    }
+
+    fn wait(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.pending.load(Ordering::Acquire) != 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(10)));
+        }
+        true
+    }
+}
+
+struct CleanupTask(Arc<AtomicUsize>);
+
+impl Drop for CleanupTask {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct TerminalIo {
-    master: Box<dyn MasterPty + Send>,
+    // Release the input pipe before the master closes the Windows pseudoconsole.
     writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
 }
 
 struct TerminalProcess {
-    io: Mutex<TerminalIo>,
-    child: Mutex<Box<dyn Child + Send + Sync>>,
+    io: Mutex<Option<TerminalIo>>,
+    child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+    stopping: AtomicBool,
+    cleanup: TerminalCleanup,
 }
 
 impl TerminalProcess {
@@ -60,6 +101,7 @@ impl TerminalProcess {
         size: PtySize,
         shell: &str,
         directory: &Path,
+        cleanup: TerminalCleanup,
     ) -> Result<(Arc<Self>, Box<dyn Read + Send>), String> {
         let pair = native_pty_system().openpty(size).map_err(display_error)?;
         let reader = pair.master.try_clone_reader().map_err(display_error)?;
@@ -70,11 +112,13 @@ impl TerminalProcess {
         command.cwd(directory);
         let child = pair.slave.spawn_command(command).map_err(display_error)?;
         let process = Arc::new(Self {
-            io: Mutex::new(TerminalIo {
-                master: pair.master,
+            io: Mutex::new(Some(TerminalIo {
                 writer,
-            }),
-            child: Mutex::new(child),
+                master: pair.master,
+            })),
+            child: Mutex::new(Some(child)),
+            stopping: AtomicBool::new(false),
+            cleanup,
         });
         process.write(prompt_initializer(shell).as_bytes())?;
         Ok((process, reader))
@@ -82,6 +126,7 @@ impl TerminalProcess {
 
     fn write(&self, data: &[u8]) -> Result<(), String> {
         let mut io = self.io.lock().map_err(session_lock_error)?;
+        let io = io.as_mut().ok_or("The terminal is closing.")?;
         io.writer
             .write_all(data)
             .and_then(|_| io.writer.flush())
@@ -90,24 +135,63 @@ impl TerminalProcess {
 
     fn resize(&self, size: PtySize) -> Result<(), String> {
         let io = self.io.lock().map_err(session_lock_error)?;
+        let io = io.as_ref().ok_or("The terminal is closing.")?;
         if io.master.get_size().is_ok_and(|current| current == size) {
             return Ok(());
         }
         io.master.resize(size).map_err(display_error)
     }
 
-    fn stop(&self) {
-        if let Ok(mut child) = self.child.lock() {
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-            }
+    fn stop(self: &Arc<Self>) {
+        if self.stopping.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let process = self.clone();
+        self.cleanup.spawn(move || {
+            let child = process
+                .child
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            terminate_child(child);
+            let io = process
+                .io
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take();
+            // ClosePseudoConsole can wait for output to drain on older Windows.
+            // Never drop the master from the window callback or the output reader.
+            drop(io);
+        });
+    }
+}
+
+fn terminate_child(child: Option<Box<dyn Child + Send + Sync>>) {
+    if let Some(mut child) = child {
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
         }
     }
 }
 
 impl Drop for TerminalProcess {
     fn drop(&mut self) {
-        self.stop();
+        let child = self
+            .child
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        let io = self
+            .io
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if child.is_some() || io.is_some() {
+            self.cleanup.spawn(move || {
+                terminate_child(child);
+                drop(io);
+            });
+        }
     }
 }
 
@@ -146,8 +230,9 @@ impl HeatedTerminal {
         size: PtySize,
         shell: &str,
         directory: PathBuf,
+        cleanup: TerminalCleanup,
     ) -> Result<(Self, Box<dyn Read + Send>), String> {
-        let (process, reader) = TerminalProcess::spawn(size, shell, &directory)?;
+        let (process, reader) = TerminalProcess::spawn(size, shell, &directory, cleanup)?;
         Ok((
             Self {
                 shell: shell.to_owned(),
@@ -186,17 +271,48 @@ pub struct PtyState {
     next_session_id: Arc<AtomicU64>,
     heating: Arc<Mutex<Heating>>,
     latest_heat_request: Arc<AtomicU64>,
+    shutting_down: Arc<AtomicBool>,
+    cleanup: TerminalCleanup,
 }
 
 impl PtyState {
     pub fn set_heating(&self, enabled: bool) -> Result<(), String> {
-        let mut heating = self.heating.lock().map_err(lock_error)?;
-        heating.enabled = enabled;
-        if !enabled {
-            self.next_heat_request();
-            heating.spare = None;
+        let spare = {
+            let mut heating = self.heating.lock().map_err(lock_error)?;
+            heating.enabled = enabled;
+            if enabled {
+                None
+            } else {
+                self.next_heat_request();
+                heating.spare.take()
+            }
+        };
+        if let Some(spare) = spare {
+            spare.process.stop();
         }
         Ok(())
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+        let state = self.clone();
+        self.cleanup.spawn(move || {
+            let terminals = {
+                let mut active = state
+                    .active
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                std::mem::take(&mut *active)
+            };
+            for terminal in terminals.into_values() {
+                terminal.stop();
+            }
+            let _ = state.set_heating(false);
+        });
+    }
+
+    pub fn wait_for_cleanup(&self, timeout: Duration) -> bool {
+        self.cleanup.wait(timeout)
     }
 
     pub fn next_heat_request(&self) -> u64 {
@@ -217,6 +333,7 @@ impl PtyState {
         let size = sanitize_size(size)?;
         let mut heating = self.heating.lock().map_err(lock_error)?;
         if !heating.enabled
+            || self.shutting_down.load(Ordering::Acquire)
             || self.latest_heat_request.load(Ordering::Relaxed) != request
             || heating
                 .spare
@@ -226,8 +343,10 @@ impl PtyState {
             return Ok(());
         }
 
-        heating.spare = None;
-        let (spare, reader) = HeatedTerminal::spawn(size, shell, directory)?;
+        if let Some(spare) = heating.spare.take() {
+            spare.process.stop();
+        }
+        let (spare, reader) = HeatedTerminal::spawn(size, shell, directory, self.cleanup.clone())?;
         self.spawn_reader(
             ReaderTarget::Heating(spare.output.clone(), Arc::downgrade(&spare.process)),
             reader,
@@ -297,7 +416,8 @@ impl PtyState {
             }
         }
 
-        let (process, reader) = TerminalProcess::spawn(size, shell, directory)?;
+        let (process, reader) =
+            TerminalProcess::spawn(size, shell, directory, self.cleanup.clone())?;
         self.register(&target, process)?;
         self.spawn_reader(ReaderTarget::Live(target), reader);
         Ok(started)
@@ -305,6 +425,9 @@ impl PtyState {
 
     fn register(&self, target: &Attachment, process: Arc<TerminalProcess>) -> Result<(), String> {
         let mut active = self.active.lock().map_err(lock_error)?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("The app is closing.".to_owned());
+        }
         let label = target.window.label();
         if active.contains_key(label) {
             return Err("A terminal session is already running in this window.".to_owned());
@@ -337,8 +460,7 @@ impl PtyState {
             .ok()
             .and_then(|mut active| active.remove(window_label));
         if let Some(terminal) = terminal {
-            terminal.output.close();
-            terminal.process.stop();
+            terminal.stop();
         }
     }
 
@@ -368,6 +490,7 @@ impl PtyState {
             };
 
             let Some(active) = active.upgrade() else {
+                drain_output(&mut *reader);
                 return;
             };
             let Attachment {
@@ -405,6 +528,9 @@ impl PtyState {
                     TerminalExit { session_id },
                 );
             }
+            // The UI no longer consumes this session. Discard any final output
+            // so ConPTY can finish closing even when its pipe was full.
+            drain_output(&mut *reader);
         });
     }
 
@@ -435,15 +561,30 @@ impl PtyState {
 
         if active
             .get(window_label)
-            .is_some_and(|terminal| terminal.id == session_id)
+            .is_none_or(|terminal| terminal.id != session_id)
         {
-            let terminal = active.remove(window_label);
-            drop(active);
-            terminal.is_some()
+            return false;
+        }
+        let terminal = active.remove(window_label);
+        drop(active);
+        if let Some(terminal) = terminal {
+            terminal.stop();
+            true
         } else {
             false
         }
     }
+}
+
+impl ActiveTerminal {
+    fn stop(&self) {
+        self.output.close();
+        self.process.stop();
+    }
+}
+
+fn drain_output(reader: &mut dyn Read) {
+    let _ = std::io::copy(reader, &mut std::io::sink());
 }
 
 fn buffer_detached_output<T: Clone>(
@@ -461,7 +602,11 @@ fn buffer_detached_output<T: Clone>(
         let mut output = output.lock().ok()?;
         match &mut *output {
             HeatedOutput::Attached(target) => return Some((target.clone(), result)),
-            HeatedOutput::Closed => return None,
+            HeatedOutput::Closed => {
+                drop(output);
+                drain_output(reader);
+                return None;
+            }
             HeatedOutput::Buffer(bytes) => match result {
                 Ok(len) if len > 0 && bytes.len() + len <= MAX_HEATED_OUTPUT => {
                     bytes.extend_from_slice(&buffer[..len]);
@@ -472,6 +617,7 @@ fn buffer_detached_output<T: Clone>(
                     if let Some(process) = process.upgrade() {
                         process.stop();
                     }
+                    drain_output(reader);
                     return None;
                 }
             },
@@ -652,6 +798,15 @@ mod tests {
 
     #[test]
     fn heats_a_real_bash_prompt_without_a_window_when_bash_is_installed() {
+        check_detached_bash_shutdown(false);
+    }
+
+    #[test]
+    fn drains_a_real_bash_terminal_when_stopped_during_output() {
+        check_detached_bash_shutdown(true);
+    }
+
+    fn check_detached_bash_shutdown(busy: bool) {
         use super::{buffer_detached_output, HeatedOutput, TerminalProcess};
         use std::{
             sync::{mpsc, Arc, Mutex},
@@ -677,8 +832,10 @@ mod tests {
         }
 
         let size = sanitize_size(TerminalSize { cols: 80, rows: 24 }).unwrap();
+        let cleanup = super::TerminalCleanup::default();
         let (process, mut reader) =
-            TerminalProcess::spawn(size, &shell, directory.path()).expect("start detached Bash");
+            TerminalProcess::spawn(size, &shell, directory.path(), cleanup.clone())
+                .expect("start detached Bash");
         let output = Arc::new(Mutex::new(HeatedOutput::<()>::Buffer(Vec::new())));
         let thread_output = output.clone();
         let weak_process = Arc::downgrade(&process);
@@ -714,10 +871,35 @@ mod tests {
             wait_for_marker(b"\x1b]7777;exec=start");
         }
 
+        if busy {
+            process
+                .write(b"while :; do printf '%080d\\n' 0; sleep 0.02; done\r")
+                .expect("start continuous output");
+            wait_for_marker(b"00000000000000000000000000000000");
+            process.stop();
+            assert!(
+                cleanup.wait(Duration::from_secs(5)),
+                "the cleanup worker stopped"
+            );
+            assert!(process.write(b"echo unexpected\r").is_err());
+        }
         drop(process);
         reader_done
             .recv_timeout(Duration::from_secs(5))
             .expect("detached reader stops when its PTY closes");
+        assert!(cleanup.wait(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn shutdown_wait_is_bounded_if_cleanup_is_stalled() {
+        use std::{sync::mpsc, time::Duration};
+
+        let cleanup = super::TerminalCleanup::default();
+        let (resume, paused) = mpsc::channel();
+        cleanup.spawn(move || paused.recv().unwrap());
+        assert!(!cleanup.wait(Duration::from_millis(20)));
+        resume.send(()).unwrap();
+        assert!(cleanup.wait(Duration::from_secs(2)));
     }
 
     #[test]
