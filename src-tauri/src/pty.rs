@@ -48,7 +48,7 @@ struct TerminalError {
 }
 
 #[derive(Clone, Default)]
-struct TerminalCleanup {
+pub(crate) struct TerminalCleanup {
     pending: Arc<AtomicUsize>,
 }
 
@@ -62,7 +62,7 @@ impl TerminalCleanup {
         });
     }
 
-    fn wait(&self, timeout: Duration) -> bool {
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
         let deadline = Instant::now() + timeout;
         while self.pending.load(Ordering::Acquire) != 0 {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -89,7 +89,7 @@ struct TerminalIo {
     master: Box<dyn MasterPty + Send>,
 }
 
-struct TerminalProcess {
+pub(crate) struct TerminalProcess {
     io: Mutex<Option<TerminalIo>>,
     child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
     stopping: AtomicBool,
@@ -97,7 +97,7 @@ struct TerminalProcess {
 }
 
 impl TerminalProcess {
-    fn spawn(
+    pub(crate) fn spawn(
         size: PtySize,
         shell: &str,
         directory: &Path,
@@ -124,7 +124,7 @@ impl TerminalProcess {
         Ok((process, reader))
     }
 
-    fn write(&self, data: &[u8]) -> Result<(), String> {
+    pub(crate) fn write(&self, data: &[u8]) -> Result<(), String> {
         let mut io = self.io.lock().map_err(session_lock_error)?;
         let io = io.as_mut().ok_or("The terminal is closing.")?;
         io.writer
@@ -133,7 +133,7 @@ impl TerminalProcess {
             .map_err(display_error)
     }
 
-    fn resize(&self, size: PtySize) -> Result<(), String> {
+    pub(crate) fn resize(&self, size: PtySize) -> Result<(), String> {
         let io = self.io.lock().map_err(session_lock_error)?;
         let io = io.as_ref().ok_or("The terminal is closing.")?;
         if io.master.get_size().is_ok_and(|current| current == size) {
@@ -142,7 +142,15 @@ impl TerminalProcess {
         io.master.resize(size).map_err(display_error)
     }
 
-    fn stop(self: &Arc<Self>) {
+    pub(crate) fn has_exited(&self) -> bool {
+        self.child.lock().is_ok_and(|mut child| {
+            child
+                .as_mut()
+                .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        })
+    }
+
+    pub(crate) fn stop(self: &Arc<Self>) {
         if self.stopping.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -583,7 +591,7 @@ impl ActiveTerminal {
     }
 }
 
-fn drain_output(reader: &mut dyn Read) {
+pub(crate) fn drain_output(reader: &mut dyn Read) {
     let _ = std::io::copy(reader, &mut std::io::sink());
 }
 
@@ -628,7 +636,7 @@ fn buffer_detached_output<T: Clone>(
 }
 
 #[cfg(target_os = "windows")]
-fn read_conpty_start(
+pub(crate) fn read_conpty_start(
     reader: &mut dyn Read,
     process: &Weak<TerminalProcess>,
     buffer: &mut [u8],
@@ -654,7 +662,7 @@ fn is_bash(shell: &str) -> bool {
     })
 }
 
-fn sanitize_size(size: TerminalSize) -> Result<PtySize, String> {
+pub(crate) fn sanitize_size(size: TerminalSize) -> Result<PtySize, String> {
     if size.cols < 2 || size.rows < 2 {
         return Err("Terminal dimensions must be at least 2 columns by 2 rows.".to_owned());
     }

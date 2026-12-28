@@ -1,4 +1,4 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { currentMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize, ProgressBarStatus } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -22,9 +22,9 @@ import { themeAppearance, type ThemeAppearance } from "./theme-appearance";
 import { builtinThemes, configuredTheme, type TerminalTheme } from "./themes";
 import "./styles.css";
 
-interface AppConfig {
-  shell: string;
-  startDirectory: string;
+export interface AppConfig {
+  shell?: string;
+  startDirectory?: string;
   fontSize: number;
   fontFamily: string;
   theme: unknown;
@@ -35,7 +35,7 @@ interface AppConfig {
   terminalMotion?: Partial<TerminalMotionSettings>;
   keyboardFeedback?: Partial<KeyboardFeedbackSettings>;
   terminalTexture?: Partial<TerminalTextureSettings>;
-  terminalHeating: boolean;
+  terminalHeating?: boolean;
 }
 
 interface LiquidCursorConfigChanged {
@@ -76,7 +76,7 @@ interface TerminalTextureConfigChanged {
   terminalTexture: TerminalTextureSettings;
 }
 
-interface TerminalSize {
+export interface TerminalSize {
   cols: number;
   rows: number;
 }
@@ -142,7 +142,19 @@ const PROMPT_HUD_SENTINEL_PATTERN = /\uE000(\d+)\uE001/;
 const PROMPT_HUD_SENTINELS_PATTERN = /\uE000\d+\uE001/g;
 const MAX_PROMPT_HUDS = 2_000;
 
-const appWindow = getCurrentWindow();
+let appWindow: ReturnType<typeof getCurrentWindow>;
+let web: typeof import("./web") | undefined;
+let transport: TerminalTransport = {
+  get connected() { return activeSessionId !== null; },
+  write: writeDesktopInput,
+  resize: (size) => invoke<void>("resize_terminal", { size }),
+};
+
+interface TerminalTransport {
+  readonly connected: boolean;
+  write(bytes: Uint8Array): void;
+  resize(size: TerminalSize): void | Promise<void>;
+}
 let previousPlacement: { position: PhysicalPosition; size: PhysicalSize; maximized: boolean } | null = null;
 let changingPlacement = false;
 const terminalElement = requiredElement("#terminal");
@@ -299,6 +311,7 @@ function updateTerminalRunningState(): void {
   if (running === terminalRunning) return;
 
   terminalRunning = running;
+  if (web) return;
   const stateVersion = ++terminalRunningStateVersion;
   void appWindow.setProgressBar({
     status: running ? ProgressBarStatus.Indeterminate : ProgressBarStatus.None,
@@ -365,7 +378,8 @@ function setWindowTitle(title: string): void {
   if (!changed) return;
 
   animateTitlebarTitle();
-  void appWindow.setTitle(title);
+  if (web) document.title = title;
+  else void appWindow.setTitle(title);
 }
 
 function updateWindowTitle(isRunning = false, command = lastCommand): void {
@@ -425,6 +439,10 @@ function createTerminal(config: AppConfig): {
 
   terminal.loadAddon(fitAddon);
   terminal.loadAddon(new WebLinksAddon((_event, uri) => {
+    if (web) {
+      window.open(uri, "_blank", "noopener,noreferrer");
+      return;
+    }
     void openUrl(uri).catch((error: unknown) => {
       console.error(`Could not open terminal link: ${uri}`, error);
     });
@@ -709,10 +727,12 @@ const terminalInputEncoder = new TextEncoder();
 let terminalInputQueue: Promise<void> | null = null;
 
 function sendTerminalInput(data: string | Uint8Array): void {
+  transport.write(typeof data === "string" ? terminalInputEncoder.encode(data) : data);
+}
+
+function writeDesktopInput(bytes: Uint8Array): void {
   const sessionId = activeSessionId;
   if (sessionId === null) return;
-
-  const bytes = typeof data === "string" ? terminalInputEncoder.encode(data) : data;
   const write = async (): Promise<void> => {
     if (activeSessionId !== sessionId) return;
 
@@ -876,6 +896,7 @@ function setupTerminal(
   liquidCursor: LiquidCursor,
   inputShadow: InputShadow,
   terminalMotion: TerminalMotion,
+  mapInput?: (data: string) => string,
 ): void {
   let queuedPtyResize: TerminalSize | null = null;
   let ptyResizeInFlight = false;
@@ -887,18 +908,18 @@ function setupTerminal(
     ptyResizeInFlight = true;
 
     try {
-      while (queuedPtyResize && activeSessionId !== null) {
+      while (queuedPtyResize && transport.connected) {
         const size = queuedPtyResize;
         queuedPtyResize = null;
         try {
-          await invoke("resize_terminal", { size });
+          await transport.resize(size);
         } catch (error: unknown) {
           showError(`Could not resize the terminal: ${String(error)}`);
         }
       }
     } finally {
       ptyResizeInFlight = false;
-      if (queuedPtyResize && activeSessionId !== null) void flushPtyResize();
+      if (queuedPtyResize && transport.connected) void flushPtyResize();
     }
   };
 
@@ -918,6 +939,7 @@ function setupTerminal(
     return true;
   });
   terminal.parser.registerOscHandler(52, async (payload) => {
+    if (web) return true;
     const separator = payload.indexOf(";");
     if (separator < 0 || payload.slice(separator + 1) === "?") return true;
 
@@ -931,7 +953,8 @@ function setupTerminal(
     }
     return true;
   });
-  terminal.onData((data) => {
+  terminal.onData((input) => {
+    const data = mapInput ? mapInput(input) : input;
     sendTerminalInput(data);
     liquidCursor.pulseTyping();
     inputShadow.show(data);
@@ -958,7 +981,7 @@ function setupTerminal(
   setupShortcuts(terminal);
 
   terminal.onResize(({ cols, rows }) => {
-    if (activeSessionId === null) return;
+    if (!transport.connected) return;
 
     // Keep ConPTY resize requests ordered and discard intermediate dimensions.
     queuedPtyResize = { cols, rows };
@@ -1101,7 +1124,7 @@ function createPromptHud(cwd: string, promptId: string): PromptHud {
     disposePromptHud(oldestHud);
   }
   renderPromptHud(hud);
-  void loadGitContext(hud);
+  if (!web) void loadGitContext(hud);
   return hud;
 }
 
@@ -1368,6 +1391,7 @@ function setupShortcuts(terminal: Terminal): void {
 
     if (!event.ctrlKey || event.metaKey || event.altKey) return true;
 
+    if (web && !navigator.clipboard) return true;
     switch (event.key.toLowerCase()) {
       case "v":
         event.preventDefault();
@@ -1399,7 +1423,7 @@ function setupShortcuts(terminal: Terminal): void {
     }
   });
 
-  if (import.meta.env.DEV) {
+  if (!web && import.meta.env.DEV) {
     window.addEventListener(
       "keydown",
       (event) => {
@@ -1417,7 +1441,7 @@ function setupShortcuts(terminal: Terminal): void {
 function closeMenu(): void {
   menuPopup.hidden = true;
   menuPopup.replaceChildren();
-  document.querySelectorAll(".menu-trigger").forEach((trigger) => {
+  document.querySelectorAll("#titlebar-menu .menu-trigger").forEach((trigger) => {
     trigger.setAttribute("aria-expanded", "false");
   });
 }
@@ -1438,8 +1462,19 @@ function menuItems(menuName: string, config: AppConfig): MenuItem[] {
         { separator: true },
         { label: "Close App", action: "close-app" },
       ];
+    case "theme":
     case "options": {
       const selectedTheme = configuredTheme(config.theme);
+      const themes = (["dark", "light"] as const).flatMap((mode): MenuItem[] => [
+        { label: mode === "dark" ? "Dark Themes" : "Light Themes", heading: true },
+        ...builtinThemes.filter((theme) => theme.mode === mode).map((theme): MenuItem => ({
+          label: theme.name,
+          action: "set-theme",
+          theme,
+          checked: theme.name === selectedTheme.name,
+        })),
+      ]);
+      if (menuName === "theme") return themes;
       return [
         { label: "Options JSON", action: "open-config" },
         {
@@ -1461,15 +1496,7 @@ function menuItems(menuName: string, config: AppConfig): MenuItem[] {
           checked: (config.uiThemeName ?? "Default Theme") === "Default Theme",
         },
         { separator: true },
-        ...(["dark", "light"] as const).flatMap((mode): MenuItem[] => [
-          { label: mode === "dark" ? "Dark Themes" : "Light Themes", heading: true },
-          ...builtinThemes.filter((theme) => theme.mode === mode).map((theme): MenuItem => ({
-            label: theme.name,
-            action: "set-theme",
-            theme,
-            checked: theme.name === selectedTheme.name,
-          })),
-        ]),
+        ...themes,
       ];
     }
     case "edit":
@@ -1532,6 +1559,15 @@ async function changeWindowPlacement(action: "center-window" | "restore-window")
   }
 }
 
+function selectTheme(terminal: Terminal, config: AppConfig, liquidCursor: LiquidCursor, theme: TerminalTheme): void {
+  config.theme = theme;
+  const appearance = themeAppearance(theme);
+  applyTheme(theme, appearance);
+  terminal.options.minimumContrastRatio = appearance.minimumContrastRatio;
+  terminal.options.theme = toXtermTheme(theme, configuredCursorAnimation(config.cursorAnimation), appearance);
+  liquidCursor.setColors(appearance.liquidCursor, appearance.liquidPulse);
+}
+
 async function runMenuAction(
   action: MenuAction,
   terminal: Terminal,
@@ -1582,13 +1618,13 @@ async function runMenuAction(
       return;
     case "set-theme": {
       if (!theme) return;
-      config.theme = theme;
-      const appearance = themeAppearance(theme);
-      applyTheme(theme, appearance);
-      terminal.options.minimumContrastRatio = appearance.minimumContrastRatio;
-      terminal.options.theme = toXtermTheme(theme, configuredCursorAnimation(config.cursorAnimation), appearance);
-      liquidCursor.setColors(appearance.liquidCursor, appearance.liquidPulse);
-      await invoke("save_config", { config });
+      selectTheme(terminal, config, liquidCursor, theme);
+      if (web) {
+        web.saveTheme(theme.name);
+        terminal.focus();
+      } else {
+        await invoke("save_config", { config });
+      }
       return;
     }
     case "set-ui-theme":
@@ -1863,6 +1899,11 @@ function setupTerminalMotionPanel(terminal: Terminal, config: AppConfig, motion:
   }).catch((error: unknown) => console.warn("Could not synchronize Terminal Motion settings.", error));
 }
 
+function applyTexture({ enabled = true, intensity = 6 }: Partial<TerminalTextureSettings> = {}): void {
+  terminalContainer.style.setProperty("--terminal-texture-opacity", `${intensity}%`);
+  terminalContainer.toggleAttribute("data-terminal-texture", enabled);
+}
+
 function setupTerminalTexturePanel(terminal: Terminal, config: AppConfig): void {
   const panel = requiredElement("#terminal-texture-panel");
   const enabled = requiredElement<HTMLInputElement>("#terminal-texture-enabled");
@@ -1873,8 +1914,7 @@ function setupTerminalTexturePanel(terminal: Terminal, config: AppConfig): void 
   const preview = (): void => {
     const opacity = `${intensity.value}%`;
     value.textContent = opacity;
-    terminalContainer.style.setProperty("--terminal-texture-opacity", opacity);
-    terminalContainer.toggleAttribute("data-terminal-texture", enabled.checked);
+    applyTexture({ enabled: enabled.checked, intensity: intensity.valueAsNumber });
   };
   const synchronize = (settings?: Partial<TerminalTextureSettings>): void => {
     revision++;
@@ -1928,8 +1968,7 @@ function setupTerminalTexturePanel(terminal: Terminal, config: AppConfig): void 
     if (revision === initialRevision) synchronize(latest.terminalTexture);
   }).catch((error: unknown) => console.warn("Could not synchronize Terminal Texture settings.", error));
 }
-function setupKeyboardFeedbackPanel(terminal: Terminal, config: AppConfig): void {
-  const feedback = new KeyboardFeedback(terminalContainer, requiredElement("#keyboard-feedback"));
+function setupKeyboardFeedbackPanel(terminal: Terminal, config: AppConfig, feedback: KeyboardFeedback): void {
   const panel = requiredElement("#keyboard-feedback-panel");
   const enabled = requiredElement<HTMLInputElement>("#keyboard-feedback-enabled");
   const level = requiredElement<HTMLInputElement>("#keyboard-feedback-level");
@@ -1997,7 +2036,6 @@ function setupKeyboardFeedbackPanel(terminal: Terminal, config: AppConfig): void
     if (event.key === "Escape" && !panel.hidden) hide(true);
   });
   window.addEventListener("resize", () => { if (!panel.hidden) positionSettingsPanel(panel); });
-  window.addEventListener("beforeunload", () => feedback.dispose(), { once: true });
 
   void listen<KeyboardFeedbackConfigChanged>("keyboard-feedback-config-changed", ({ payload }) => {
     if (payload.sourceWindow !== appWindow.label) synchronize(payload.keyboardFeedback);
@@ -2304,7 +2342,7 @@ function openMenu(
     menuPopup.append(button);
   }
 
-  document.querySelectorAll(".menu-trigger").forEach((item) => {
+  document.querySelectorAll("#titlebar-menu .menu-trigger").forEach((item) => {
     item.setAttribute("aria-expanded", String(item === trigger));
   });
   const bounds = trigger.getBoundingClientRect();
@@ -2349,21 +2387,27 @@ function setupTitlebar(
   config: AppConfig,
   liquidCursor: LiquidCursor,
   inputShadow: InputShadow,
+  isWebUi: boolean,
 ): () => void {
-  setupLiquidCursorPanel(terminal, config, liquidCursor, inputShadow);
-  setupHeaderLoadingPanel(terminal, config);
-  const triggers = document.querySelectorAll<HTMLButtonElement>(".menu-trigger");
   const titlebar = requiredElement("#titlebar");
   const titlebarIcon = requiredElement("#titlebar-icon");
   const titlebarToggle = requiredElement("#titlebar-toggle") as HTMLButtonElement;
   const titlebarMenu = requiredElement("#titlebar-menu");
-  const minimize = requiredElement("#window-minimize");
-  const maximize = requiredElement("#window-maximize");
-  const close = requiredElement("#window-close");
-
-  titlebar.addEventListener("mousedown", onTitlebarMouseDown);
+  if (isWebUi) {
+    const theme = requiredElement<HTMLButtonElement>('[data-menu="options"]');
+    theme.dataset.menu = "theme";
+    theme.textContent = "Theme";
+    titlebarMenu.replaceChildren(theme);
+    titlebarMenu.hidden = false;
+    titlebarToggle.remove();
+    titlebarIcon.remove();
+    requiredElement(".window-controls").remove();
+    document.querySelectorAll(".settings-panel").forEach((panel) => panel.remove());
+  }
+  const triggers = titlebarMenu.querySelectorAll<HTMLButtonElement>(".menu-trigger");
 
   const closeTitlebarMenu = (): void => {
+    if (isWebUi) return;
     const titleWasHidden = titlebarTitle.hidden;
     titlebarIcon.setAttribute("hidden", "");
     titlebarMenu.hidden = true;
@@ -2441,6 +2485,15 @@ function setupTitlebar(
     closeTitlebarMenu();
     terminal.focus();
   });
+  if (isWebUi) return closeMenu;
+
+  setupLiquidCursorPanel(terminal, config, liquidCursor, inputShadow);
+  setupHeaderLoadingPanel(terminal, config);
+  const minimize = requiredElement("#window-minimize");
+  const maximize = requiredElement("#window-maximize");
+  const close = requiredElement("#window-close");
+
+  titlebar.addEventListener("mousedown", onTitlebarMouseDown);
   window.addEventListener("keydown", (event) => {
     if (event.key === "Alt") {
       event.preventDefault();
@@ -2512,21 +2565,101 @@ async function setupCloseAfterCursorSave(): Promise<void> {
   ]);
 }
 
-async function bootstrap(): Promise<void> {
-  await Promise.all([setupCloseAfterCursorSave(), setupTerminalSessionEvents()]);
+async function desktopConfig(): Promise<AppConfig> {
+  appWindow = getCurrentWindow();
+  await Promise.all([import("./window-loading"), setupCloseAfterCursorSave(), setupTerminalSessionEvents()]);
   setupLoadingScreenDragging();
-  const config = await invoke<AppConfig>("get_config");
-  terminalHeating = config.terminalHeating;
-  shellName = configuredShellName(config.shell);
+  window.addEventListener("contextmenu", (event) => event.preventDefault());
+  window.addEventListener("beforeunload", () => {
+    activeSharedTerminalOutput?.dispose();
+    activeSharedTerminalOutput = null;
+    void invoke("stop_terminal");
+  });
+  return invoke<AppConfig>("get_config");
+}
+
+async function bootstrap(): Promise<void> {
+  const isWebUi = !isTauri();
+  if (isWebUi) web = await import("./web");
+  const config = web ? await web.authenticate() : await desktopConfig();
+  await mountUi(config, isWebUi);
+}
+
+async function mountUi(config: AppConfig, isWebUi: boolean): Promise<void> {
+  requiredElement("#app").hidden = false;
+  terminalHeating = !isWebUi && !!config.terminalHeating;
+  shellName = configuredShellName(config.shell ?? "");
   applyUiTheme(config.uiThemeName);
   const { terminal, fitAddon, liquidCursor, inputShadow } = createTerminal(config);
   const terminalMotion = new TerminalMotion(terminal, config.terminalMotion);
-  setupTerminalMotionPanel(terminal, config, terminalMotion);
-  setupKeyboardFeedbackPanel(terminal, config);
-  setupTerminalTexturePanel(terminal, config);
+  const feedback = new KeyboardFeedback(terminalContainer, requiredElement("#keyboard-feedback"));
+  feedback.setSettings(configuredKeyboardFeedbackSettings(config.keyboardFeedback));
+  applyHeaderLoadingSettings(configuredHeaderLoadingSettings(config.headerLoading));
+  applyTexture(config.terminalTexture);
+  window.addEventListener("beforeunload", () => feedback.dispose(), { once: true });
+  const restoreTerminalFocus = setupTitlebar(terminal, config, liquidCursor, inputShadow, isWebUi);
+  const mapInput = isWebUi ? web?.setupMobileKeys(terminal) : undefined;
+  setupTerminal(terminal, fitAddon, liquidCursor, inputShadow, terminalMotion, mapInput);
+  clearError();
 
-  setupTerminal(terminal, fitAddon, liquidCursor, inputShadow, terminalMotion);
-  const restoreTerminalFocus = setupTitlebar(terminal, config, liquidCursor, inputShadow);
+  if (web) {
+    web.watchTheme((name) => selectTheme(terminal, config, liquidCursor, configuredTheme({ name })));
+    const resetWebScreen = () => terminal.write("", () => {
+      terminal.reset();
+      acceptingShellCommand = false;
+      clearTrackedCommand();
+      currentCwd = "";
+      shellTitle = null;
+      oscProgressRunning = false;
+      activeHud = null;
+      focusedHud = null;
+      for (const hud of [...promptHuds]) disposePromptHud(hud);
+      clearTitleProgress();
+      updateWindowTitle();
+    });
+    let focusOnConnect = true;
+    const socket = new web.WebTransport({
+      size: () => currentSize(terminal),
+      output: (bytes) => writeTerminalOutput(terminal, inputShadow, bytes, terminalConnectionVersion),
+      outputGap: () => {
+        resetWebScreen();
+        terminal.write("\x1b[2m[Some terminal output was no longer available.]\x1b[0m\r\n");
+      },
+      afterOutput: (callback) => terminal.write("", callback),
+      state: (state) => {
+        terminal.options.disableStdin = state.kind !== "connected";
+        revealTerminal(true);
+        if (state.kind === "connected") {
+          clearError();
+          if (focusOnConnect) terminal.focus();
+          focusOnConnect = false;
+          return;
+        }
+        showError(state.message);
+        if (state.kind !== "ended") return;
+        clearTitleProgress();
+        const action = document.createElement("button");
+        action.type = "button";
+        action.id = "web-new-terminal";
+        action.className = "settings-action";
+        action.textContent = "Open New Terminal";
+        action.onclick = () => {
+          resetWebScreen();
+          focusOnConnect = true;
+          socket.startNew();
+        };
+        errorElement.append(action);
+      },
+    });
+    transport = socket;
+    terminal.options.disableStdin = true;
+    socket.connect();
+    return;
+  }
+
+  setupTerminalMotionPanel(terminal, config, terminalMotion);
+  setupKeyboardFeedbackPanel(terminal, config, feedback);
+  setupTerminalTexturePanel(terminal, config);
   await Promise.all([
     setupWindowFocus(() => {
       restoreTerminalFocus();
@@ -2537,22 +2670,16 @@ async function bootstrap(): Promise<void> {
       if (enabled) warmCurrentDirectory(terminal);
     }),
   ]);
-
-  clearError();
   await connectTerminal(terminal, inputShadow);
 }
 
-window.addEventListener("contextmenu", (event) => {
-  event.preventDefault();
-});
-
-window.addEventListener("beforeunload", () => {
-  activeSharedTerminalOutput?.dispose();
-  activeSharedTerminalOutput = null;
-  void invoke("stop_terminal");
-});
-
 void bootstrap().catch((error: unknown) => {
+  const access = document.querySelector("#web-status");
+  if (access) {
+    access.textContent = `Could not start the terminal: ${String(error)}`;
+    return;
+  }
+  requiredElement("#app").hidden = false;
   revealTerminal();
   showError(`Could not start the terminal: ${String(error)}`);
 });

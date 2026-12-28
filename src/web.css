@@ -1,0 +1,141 @@
+@font-face {
+  font-family: "JetBrainsMono NF";
+  src: url("./fonts/JetBrainsMonoNerdFont-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrainsMono NF";
+  src: url("./fonts/JetBrainsMonoNerdFont-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrainsMono NF";
+  src: url("./fonts/JetBrainsMonoNerdFont-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrainsMono NF";
+  src: url("./fonts/JetBrainsMonoNerdFont-BoldItalic.woff2") format("woff2");
+  font-weight: 700;
+  font-style: italic;
+  font-display: swap;
+}
+
+#web-token {
+  min-width: 0;
+  border: 1px solid var(--terminal-border);
+  background: var(--terminal-background);
+  color: inherit;
+  width: 12rem;
+  padding: 4px;
+  font: inherit;
+  font-size: 16px;
+}
+
+#web-access {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  padding: 8px;
+  background: var(--terminal-background);
+  text-align: center;
+  font-size: 14px;
+}
+
+#web-login {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+#web-login[hidden] {
+  display: none;
+}
+
+#web-status {
+  margin: 8px 0 0;
+}
+
+#web-new-terminal {
+  display: block;
+  min-height: 36px;
+  margin-top: 8px;
+  border-color: currentColor;
+}
+
+#mobile-keys {
+  display: grid;
+  flex: none;
+  width: min(100%, var(--visible-width, 100%));
+  margin-left: var(--visible-left, 0px);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 36px), 1fr));
+  gap: 4px;
+  padding: 4px 6px max(4px, env(safe-area-inset-bottom));
+  border-top: 1px solid var(--terminal-border);
+  background: var(--terminal-background);
+  user-select: none;
+  touch-action: manipulation;
+}
+
+#mobile-keys[hidden] {
+  display: none;
+}
+
+#mobile-keys button {
+  min-width: 0;
+  min-height: 38px;
+  padding: 0;
+  border-radius: 3px;
+  background: var(--titlebar-hover);
+}
+
+#mobile-keys button:is(:active, [aria-pressed="true"]) {
+  background: var(--terminal-foreground);
+  color: var(--terminal-background);
+}
+
+/* Local opt-in metrics only. Don't include the URL, terminal text or keys. */
+:root[data-keyboard]::after {
+  content: attr(data-keyboard);
+  position: fixed;
+  z-index: 30;
+  top: var(--visible-top, 0);
+  left: 0;
+  padding: 4px 8px;
+  color: var(--terminal-foreground);
+  background: var(--terminal-background);
+  font: 12px/1.5 monospace;
+  pointer-events: none;
+}
+@media (pointer: coarse), (max-width: 640px) {
+  #app {
+    height: var(--visible-height, 100dvh);
+    top: var(--visible-top, 0);
+  }
+
+  .menu-popup {
+    max-height: calc(var(--visible-height, 100dvh) - 34px);
+  }
+
+  .menu-item {
+    min-height: 36px;
+  }
+
+  #terminal .xterm-helper-textarea {
+    font-size: 16px !important; /* Keep iOS from zooming when xterm focuses. */
+  }
+}

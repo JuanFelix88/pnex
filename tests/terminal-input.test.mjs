@@ -81,6 +81,7 @@ function fixture({ heated = false, startupCommand } = {}) {
     require(name) {
       switch (name) {
         case "@tauri-apps/api/core": return {
+          isTauri: () => true,
           Channel: class {},
           invoke(command, bytes) {
             if (command === "get_config") return new Promise(() => {}); // Pause unrelated app bootstrap.

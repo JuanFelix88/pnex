@@ -2,6 +2,7 @@ mod config;
 pub mod notification;
 mod pty;
 mod terminal_output;
+mod web;
 
 use config::{
     AppConfig, ConfigStore, CursorAnimation, HeaderLoadingSettings, KeyboardFeedbackSettings,
@@ -811,6 +812,13 @@ mod tests {
     }
 }
 
+pub fn run_web() -> Result<(), String> {
+    web::run(app_context().assets.into())
+}
+
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -898,7 +906,7 @@ pub fn run() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building pnex")
         .run({
             let exit_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));

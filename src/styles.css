@@ -36,7 +36,7 @@ body {
   background: var(--terminal-background);
 }
 
-#app {
+#app:not([hidden]) {
   position: relative;
   display: flex;
   flex-direction: column;
