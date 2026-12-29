@@ -267,6 +267,7 @@ async fn serve(assets: WebAssets, override_token: Option<Arc<str>>) -> Result<()
         .route("/", get(index))
         .route("/assets/{name}", get(asset))
         .route(TERMINAL_PATH, get(upgrade))
+        .route("/_pnex/terminal/commands", axum::routing::post(commands))
         .route(
             "/_pnex/terminal/access",
             get(check_access)
@@ -353,6 +354,7 @@ fn asset_content_type(name: &str) -> Option<&'static str> {
     }
     match name.rsplit_once('.')? {
         (_, "js") => Some("text/javascript; charset=utf-8"),
+        (_, "wasm") => Some("application/wasm"),
         (_, "css") => Some("text/css; charset=utf-8"),
         (_, "png") => Some("image/png"),
         (_, "woff2") => Some("font/woff2"),
@@ -370,7 +372,7 @@ fn asset_response(assets: &WebAssets, path: &str, content_type: &'static str) ->
         (header::CACHE_CONTROL, "no-store"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         (header::REFERRER_POLICY, "no-referrer"),
-        (header::CONTENT_SECURITY_POLICY, "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"),
+        (header::CONTENT_SECURITY_POLICY, "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'"),
     ], bytes).into_response()
 }
 
@@ -406,6 +408,17 @@ fn has_access(headers: &HeaderMap, token: &str) -> bool {
         .any(|(name, value)| {
             name == COOKIE_NAME && bool::from(value.as_bytes().ct_eq(token.as_bytes()))
         })
+}
+
+async fn commands(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    if !same_origin(&headers) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !has_access(&headers, &state.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let names = crate::pty::command_names(&state.shell).await;
+    ([(header::CACHE_CONTROL, "no-store")], Json(names)).into_response()
 }
 
 async fn check_access(State(state): State<WebState>, headers: HeaderMap) -> Response {
@@ -493,6 +506,7 @@ async fn upgrade(
                 return;
             };
             let resumed = hello.session_id.is_some();
+            let bash_windows = crate::pty::bash_windows(&state.shell);
             let attachment = match hello.session_id {
                 Some(id) => state.sessions.attach(id),
                 None => {
@@ -526,7 +540,7 @@ async fn upgrade(
                 close(&mut socket, 1013, "Terminal input is busy.").await;
                 return;
             }
-            run_terminal(socket, attachment, shutdown, hello.offset).await;
+            run_terminal(socket, attachment, shutdown, hello.offset, bash_windows).await;
         })
 }
 
@@ -541,13 +555,15 @@ async fn run_terminal(
     mut attachment: Attachment,
     mut shutdown: watch::Receiver<bool>,
     requested_offset: u64,
+    bash_windows: Option<bool>,
 ) {
     let Some((mut offset, replay_end)) = attachment.replay_range(requested_offset) else {
         close(&mut socket, 1008, "Invalid terminal output position.").await;
         return;
     };
-    let ready =
-        serde_json::json!({ "type": "ready", "sessionId": attachment.id, "offset": offset });
+    let ready = serde_json::json!({
+        "type": "ready", "sessionId": attachment.id, "offset": offset, "bashWindows": bash_windows
+    });
     if !send(&mut socket, Message::Text(ready.to_string().into())).await {
         return;
     }
@@ -720,6 +736,11 @@ mod tests {
     #[test]
     fn serves_only_named_frontend_assets() {
         assert!(asset_content_type("web-123.js").is_some());
+        assert_eq!(
+            asset_content_type("bash-123.wasm"),
+            Some("application/wasm")
+        );
+        assert_eq!(asset_content_type("../secret.wasm"), None);
         assert_eq!(
             asset_content_type("JetBrainsMonoNerdFont-Regular-123.woff2"),
             Some("font/woff2")

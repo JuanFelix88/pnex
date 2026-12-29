@@ -1,3 +1,4 @@
+pub mod bash_commands;
 mod config;
 pub mod notification;
 mod pty;
@@ -92,6 +93,11 @@ impl WindowStartDirectories {
 #[tauri::command]
 fn get_config(state: State<'_, ConfigStore>) -> Result<AppConfig, String> {
     state.get()
+}
+
+#[tauri::command]
+async fn bash_command_names(state: State<'_, ConfigStore>) -> Result<Option<Vec<String>>, String> {
+    Ok(pty::command_names(&state.get()?.shell).await)
 }
 
 #[tauri::command]
@@ -852,6 +858,7 @@ pub fn run() {
         .manage(AppCloseState::default())
         .invoke_handler(tauri::generate_handler![
             get_config,
+            bash_command_names,
             save_config,
             save_liquid_cursor,
             save_header_loading,

@@ -35,6 +35,7 @@ pub struct TerminalStarted {
     pub(crate) startup_command: Option<String>,
     pub(crate) output_mode: String,
     pub(crate) heated: bool,
+    bash_windows: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -399,6 +400,7 @@ impl PtyState {
             startup_command: None,
             output_mode: output.mode().to_owned(),
             heated: false,
+            bash_windows: bash_windows(shell),
         };
         let target = Attachment {
             window,
@@ -671,11 +673,42 @@ pub(crate) fn read_conpty_start(
     reader.read(buffer)
 }
 
+pub(crate) fn bash_windows(shell: &str) -> Option<bool> {
+    is_bash(shell).then_some(cfg!(windows))
+}
+
 fn is_bash(shell: &str) -> bool {
+    bash_program(shell).is_some()
+}
+
+fn bash_program(shell: &str) -> Option<PathBuf> {
     let (program, _) = parse_shell(shell);
-    program.rsplit(['/', '\\']).next().is_some_and(|name| {
-        name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe")
+    let name = program.rsplit(['/', '\\']).next()?;
+    (name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe"))
+        .then(|| PathBuf::from(program))
+}
+
+pub(crate) async fn command_names(shell: &str) -> Option<Vec<String>> {
+    let program = bash_program(shell)?;
+    // Serialize cold starts, not PTY I/O. Only host configuration supplies keys.
+    static CACHE: std::sync::LazyLock<tokio::sync::Mutex<HashMap<PathBuf, Vec<String>>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut cache = CACHE.lock().await;
+    if let Some(names) = cache.get(&program) {
+        return Some(names.clone());
+    }
+    let path = program.clone();
+    let names = tokio::task::spawn_blocking(move || {
+        if cfg!(windows) && !path.is_absolute() {
+            // Never launch a probe relative to the working directory.
+            return Some(crate::bash_commands::scan(&std::env::var_os("PATH")?));
+        }
+        crate::bash_commands::discover(&path).ok()
     })
+    .await
+    .ok()??;
+    cache.insert(program, names.clone());
+    Some(names)
 }
 
 pub(crate) fn sanitize_size(size: TerminalSize) -> Result<PtySize, String> {
@@ -818,6 +851,14 @@ mod tests {
         ));
         assert!(!super::is_bash("pwsh.exe"));
         assert!(!super::is_bash("my-bash-wrapper"));
+        assert_eq!(super::bash_windows("pwsh.exe"), None);
+        assert_eq!(super::bash_windows("bash -i"), Some(cfg!(windows)));
+        assert_eq!(
+            super::bash_program(r#""C:\Program Files\Git\bin\bash.exe" --login -i"#),
+            Some(std::path::PathBuf::from(
+                r"C:\Program Files\Git\bin\bash.exe"
+            ))
+        );
     }
 
     #[test]

@@ -2,6 +2,7 @@ packages: []
 
 allowBuilds:
   esbuild: true
+  tree-sitter-bash: false
 
 onlyBuiltDependencies:
   - esbuild

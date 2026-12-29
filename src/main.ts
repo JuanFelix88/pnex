@@ -7,6 +7,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import { BashEditor } from "./bash/terminal";
 import { InputShadow } from "./input-shadow";
 import { KeyboardFeedback, configuredKeyboardFeedbackSettings, type KeyboardFeedbackSettings } from "./keyboard-feedback";
 import {
@@ -88,6 +89,7 @@ interface TerminalStarted {
   startupCommand?: string;
   outputMode: "channel" | "shared";
   heated: boolean;
+  bashWindows: boolean | null;
 }
 
 interface TerminalExit {
@@ -146,6 +148,16 @@ const MAX_PROMPT_HUDS = 2_000;
 
 let appWindow: ReturnType<typeof getCurrentWindow>;
 let web: typeof import("./web") | undefined;
+let bashEditor: BashEditor | undefined;
+
+function startBashEditor(windows: boolean | null) {
+  bashEditor?.start(windows, async () => {
+    if (!web) return invoke<string[] | null>("bash_command_names");
+    const response = await fetch("/_pnex/terminal/commands", { method: "POST" });
+    return response.ok ? response.json() : null;
+  });
+}
+
 let transport: TerminalTransport = {
   get connected() { return activeSessionId !== null; },
   write: writeDesktopInput,
@@ -817,6 +829,7 @@ async function connectTerminal(terminal: Terminal, inputShadow: InputShadow): Pr
   }
   activeSessionId = started.sessionId;
   activeSessionHeated = started.heated;
+  startBashEditor(started.bashWindows);
   revealFirstPrompt();
   if (!started.heated && !terminalRevealed) loadingScreen.hidden = false;
   warmCurrentDirectory(terminal);
@@ -833,6 +846,7 @@ async function setupTerminalSessionEvents(): Promise<void> {
         activeSharedTerminalOutput = null;
         sharedOutput?.closeAfterDrain();
         activeSessionId = null;
+        bashEditor?.stop();
         acceptingShellCommand = false;
         clearTrackedCommand();
         oscProgressRunning = false;
@@ -875,6 +889,7 @@ async function resetTerminalSession(terminal: Terminal, inputShadow: InputShadow
     oscProgressRunning = false;
     clearTitleProgress();
     await invoke("stop_terminal");
+    bashEditor?.stop();
     terminal.reset();
     clearError();
     updateWindowTitle();
@@ -1076,6 +1091,7 @@ function setupPromptHud(terminal: Terminal): void {
       pendingExitCode = Number.isFinite(exitCode) ? exitCode : 1;
     } else if (key === "exec") {
       if (value === "enabled") shellConfirmsExecution = true;
+      if (value === "start") bashEditor?.prompt(null);
       if (value === "start" && pendingCloneCommand !== null) {
         runningCloneCommand = pendingCloneCommand;
         pendingCloneCommand = null;
@@ -1083,6 +1099,7 @@ function setupPromptHud(terminal: Terminal): void {
     } else if (key === "cwd") {
       const promptId = pendingPromptId;
       pendingPromptId = null;
+      bashEditor?.prompt(promptId);
 
       // A repeated PS1 redraw leaves the same sentinel in the xterm buffer.
       if (promptId !== null && activeHud?.promptId === promptId) return true;
@@ -1570,6 +1587,7 @@ function selectTheme(terminal: Terminal, config: AppConfig, liquidCursor: Liquid
   applyTheme(theme, appearance);
   terminal.options.minimumContrastRatio = appearance.minimumContrastRatio;
   terminal.options.theme = toXtermTheme(theme, configuredCursorAnimation(config.cursorAnimation), appearance);
+  bashEditor?.paint();
   liquidCursor.setColors(appearance.liquidCursor, appearance.liquidPulse);
 }
 
@@ -2596,6 +2614,8 @@ async function mountUi(config: AppConfig, isWebUi: boolean): Promise<void> {
   shellName = configuredShellName(config.shell ?? "");
   applyUiTheme(config.uiThemeName);
   const { terminal, fitAddon, liquidCursor, inputShadow } = createTerminal(config);
+  bashEditor = new BashEditor(terminal);
+  window.addEventListener("beforeunload", () => bashEditor?.stop(), { once: true });
   const terminalMotion = new TerminalMotion(terminal, config.terminalMotion);
   const feedback = new KeyboardFeedback(terminalContainer, requiredElement("#keyboard-feedback"));
   feedback.setSettings(configuredKeyboardFeedbackSettings(config.keyboardFeedback));
@@ -2610,6 +2630,7 @@ async function mountUi(config: AppConfig, isWebUi: boolean): Promise<void> {
   if (web) {
     web.watchTheme((name) => selectTheme(terminal, config, liquidCursor, configuredTheme({ name })));
     const resetWebScreen = () => terminal.write("", () => {
+      bashEditor?.prompt(null);
       terminal.reset();
       acceptingShellCommand = false;
       clearTrackedCommand();
@@ -2635,6 +2656,7 @@ async function mountUi(config: AppConfig, isWebUi: boolean): Promise<void> {
         terminal.options.disableStdin = state.kind !== "connected";
         revealTerminal(true);
         if (state.kind === "connected") {
+          startBashEditor(state.bashWindows);
           clearError();
           if (focusOnConnect) terminal.focus();
           focusOnConnect = false;
@@ -2642,6 +2664,7 @@ async function mountUi(config: AppConfig, isWebUi: boolean): Promise<void> {
         }
         showError(state.message);
         if (state.kind !== "ended") return;
+        bashEditor?.stop();
         clearTitleProgress();
         const action = document.createElement("button");
         action.type = "button";

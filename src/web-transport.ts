@@ -8,7 +8,7 @@ const heartbeatTimeout = 45_000;
 const sessionIdPattern = /^[0-9a-f]{32}$/;
 
 type ConnectionState =
-  | { kind: "connected" }
+  | { kind: "connected"; bashWindows: boolean | null }
   | { kind: "reconnecting" | "ended" | "auth-required"; message: string };
 
 interface TerminalView {
@@ -20,7 +20,7 @@ interface TerminalView {
 }
 
 type Control =
-  | { type: "ready"; sessionId: string; offset: number }
+  | { type: "ready"; sessionId: string; offset: number; bashWindows: boolean | null }
   | { type: "gap"; offset: number };
 
 function parseControl(text: string): Control | undefined {
@@ -31,7 +31,8 @@ function parseControl(text: string): Control | undefined {
   if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) return;
   if (type === "gap") return { type, offset };
   if (type === "ready" && "sessionId" in value && typeof value.sessionId === "string" && sessionIdPattern.test(value.sessionId)) {
-    return { type, offset, sessionId: value.sessionId };
+    const bashWindows = "bashWindows" in value && typeof value.bashWindows === "boolean" ? value.bashWindows : null;
+    return { type, offset, sessionId: value.sessionId, bashWindows };
   }
 }
 
@@ -130,6 +131,7 @@ export class WebTransport {
     socket.binaryType = "arraybuffer";
     const requestedId = this.sessionId;
     let identified = false;
+    let bashWindows: boolean | null = null;
     let synced = false;
     let opened = false;
     this.watchdog = window.setInterval(() => {
@@ -156,7 +158,7 @@ export class WebTransport {
             this.ready = true;
             this.attempt = 0;
             this.resize(this.view.size());
-            this.view.state({ kind: "connected" });
+            this.view.state({ kind: "connected", bashWindows });
           });
           return;
         }
@@ -169,6 +171,7 @@ export class WebTransport {
         }
         if (control.type === "ready") {
           identified = true;
+          bashWindows = control.bashWindows;
           this.remember(control.sessionId);
         }
         if (control.offset > this.offset) this.view.outputGap();
