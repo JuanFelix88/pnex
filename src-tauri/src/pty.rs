@@ -1,3 +1,6 @@
+#[cfg(target_os = "windows")]
+mod conpty;
+
 use crate::terminal_output::TerminalOutput;
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::{Deserialize, Serialize};
@@ -103,6 +106,8 @@ impl TerminalProcess {
         directory: &Path,
         cleanup: TerminalCleanup,
     ) -> Result<(Arc<Self>, Box<dyn Read + Send>), String> {
+        #[cfg(target_os = "windows")]
+        conpty::initialize()?;
         let pair = native_pty_system().openpty(size).map_err(display_error)?;
         let reader = pair.master.try_clone_reader().map_err(display_error)?;
         let writer = pair.master.take_writer().map_err(display_error)?;
@@ -641,16 +646,27 @@ pub(crate) fn read_conpty_start(
     process: &Weak<TerminalProcess>,
     buffer: &mut [u8],
 ) -> std::io::Result<usize> {
-    // portable-pty creates ConPTY with INHERIT_CURSOR. A real xterm would
-    // answer the query; a detached terminal starts at row 1, column 1.
-    const QUERY: &[u8] = b"\x1b[6n";
-    let prefix = &mut buffer[..QUERY.len()];
+    // Detached terminals have no xterm yet. Only answer the host's initial
+    // CPR and DA1 (as xterm.js would), never a later application's queries.
+    let prefix = &mut buffer[..4];
     reader.read_exact(prefix)?;
-    if prefix != QUERY {
-        return Ok(QUERY.len());
+    if prefix == b"\x1b[1t" {
+        // OpenConsole may announce a restored window before INHERIT_CURSOR.
+        reader.read_exact(prefix)?;
+    }
+    if prefix != b"\x1b[6n" {
+        return Ok(prefix.len());
     }
     let process = process.upgrade().ok_or(std::io::ErrorKind::BrokenPipe)?;
     process.write(b"\x1b[1;1R").map_err(std::io::Error::other)?;
+    let da1 = &mut buffer[..3];
+    reader.read_exact(da1)?;
+    if da1 != b"\x1b[c" {
+        return Ok(da1.len());
+    }
+    process
+        .write(b"\x1b[?1;2c")
+        .map_err(std::io::Error::other)?;
     drop(process);
     reader.read(buffer)
 }

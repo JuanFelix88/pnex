@@ -53,5 +53,6 @@ Trate `~/pnex-web.json` como senha: não compartilhe o arquivo. Para trocar o to
 - `pnpm tauri dev`: inicia o desktop em modo de desenvolvimento.
 - Para testar `--web` com um binário de desenvolvimento, rode `pnpm build` antes. O binário carrega `dist/` nesse modo.
 - `pnpm tauri build --no-bundle`: gera um executável Release com a interface e as fontes embutidas. No Windows, fica em `src-tauri/target/release/pnex.exe`.
+- No Windows, basta distribuir o `pnex.exe`. Para que aplicativos consultem as cores da janela via OSC 10/11, o PNEX inclui o [ConPTY da Microsoft](https://www.nuget.org/packages/Microsoft.Windows.Console.ConPTY/1.25.261218001). Ao abrir o primeiro terminal, ele extrai e verifica `conpty.dll`, `OpenConsole.exe` e a licença em `%LOCALAPPDATA%\pnex\conpty\<versão>\<arquitetura>`, sem download.
 - `node --test tests/*.test.mjs`: executa os testes da interface.
 - `cargo test --release --manifest-path src-tauri/Cargo.toml --lib`: executa os testes do backend.

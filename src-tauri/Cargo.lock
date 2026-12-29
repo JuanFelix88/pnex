@@ -546,6 +546,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "conpty-bin-vendored"
+version = "1.25.2612180010"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9d4427ead5f4bb280a37869cc557e092aa7800f10b804199eb11d220bf50bb24"
+
+[[package]]
 name = "cookie"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2590,6 +2596,8 @@ name = "pnex"
 version = "1.1.2"
 dependencies = [
  "axum",
+ "conpty-bin-vendored",
+ "dirs",
  "getrandom 0.4.3",
  "notify-rust",
  "portable-pty",
