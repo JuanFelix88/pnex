@@ -10,14 +10,14 @@ function fixture(webgl = null) {
   let nextFrame = 0;
   let now = 0;
   let focused = true;
-  const stats = { arcs: [], reads: 0, clears: [], transforms: [], warnings: [], text: [] };
+  const stats = { arcs: [], reads: 0, clears: [], transforms: [], warnings: [], text: [], fonts: [] };
   const context2d = () => ({
     fillStyle: "#ffffff", globalAlpha: 1,
     setTransform(...args) { stats.transforms.push(args); },
     clearRect(...args) { stats.clears.push(args); },
     save() {}, restore() {}, beginPath() {},
     rect() {}, clip() {}, fill() {}, stroke() {},
-    fillText(...args) { stats.text.push(args); },
+    fillText(...args) { stats.text.push(args); stats.fonts.push(this.font); },
     arc(x, y, radius) { stats.arcs.push({ x, y, radius }); },
   });
   class Element extends EventTarget {
@@ -522,6 +522,20 @@ test("WebGL context loss switches to Canvas 2D without resetting live particles"
   assert.ok(f.stats.arcs.length > 0);
   assert.equal(gl.calls.losses, 0);
   particles.dispose();
+});
+
+test("glow uses the terminal weights for normal and bold italic cells", () => {
+  const f = fixture();
+  f.terminal.options.fontWeight = 500;
+  f.terminal.options.fontWeightBold = 800;
+  f.lines[0][0] = cell("A");
+  f.lines[0][1] = cell("B", 0xff0000, { isBold: () => true, isItalic: () => true });
+  const motion = new f.TerminalMotion(f.terminal, { particleCount: 0 });
+  assert.deepEqual(f.stats.fonts, ["500 14px monospace", "italic 800 14px monospace"]);
+  f.terminal.options.fontWeightBold = 900;
+  f.render(0);
+  assert.equal(f.stats.fonts.at(-1), "italic 900 14px monospace");
+  motion.dispose();
 });
 
 test("glow caches identical runs and repaints changes, erasures and font changes in CSS fallback", () => {

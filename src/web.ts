@@ -69,7 +69,11 @@ export async function authenticate(): Promise<AppConfig> {
     // Use the server's theme.
   }
   // xterm caches its cell metrics at open, so wait for the bundled WOFF2.
-  await document.fonts.load(`${config.fontSize}px ${config.fontFamily}`);
+  const font = `${config.fontSize}px ${config.fontFamily}`;
+  await Promise.all([
+    document.fonts.load(`${config.fontWeight} ${font}`),
+    document.fonts.load(`${config.fontWeightBold} ${font}`),
+  ]);
   access.remove();
   return config;
 }

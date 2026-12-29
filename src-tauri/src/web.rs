@@ -68,6 +68,8 @@ struct Login {
 struct TerminalAppearance {
     font_family: String,
     font_size: u16,
+    font_weight: u16,
+    font_weight_bold: u16,
     theme: serde_json::Value,
     cursor_animation: CursorAnimation,
     liquid_cursor: LiquidCursorSettings,
@@ -279,6 +281,8 @@ async fn serve(assets: WebAssets, override_token: Option<Arc<str>>) -> Result<()
             appearance: Arc::new(TerminalAppearance {
                 font_family: config.font_family,
                 font_size: config.font_size,
+                font_weight: config.font_weight,
+                font_weight_bold: config.font_weight_bold,
                 theme: config.theme,
                 cursor_animation: config.cursor_animation,
                 liquid_cursor: config.liquid_cursor,

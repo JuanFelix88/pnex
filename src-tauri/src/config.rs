@@ -147,6 +147,8 @@ pub struct AppConfig {
     pub start_directory: String,
     pub font_size: u16,
     pub font_family: String,
+    pub font_weight: u16,
+    pub font_weight_bold: u16,
     pub theme: Value,
     pub cursor_animation: CursorAnimation,
     pub liquid_cursor: LiquidCursorSettings,
@@ -166,6 +168,8 @@ impl Default for AppConfig {
             start_directory: "~/".to_owned(),
             font_size: 14,
             font_family: DEFAULT_FONT_FAMILY.to_owned(),
+            font_weight: 400,
+            font_weight_bold: 700,
             theme: default_theme(),
             cursor_animation: CursorAnimation::Liquid,
             liquid_cursor: LiquidCursorSettings::default(),
@@ -291,6 +295,7 @@ impl ConfigStore {
                 ));
             }
         };
+        validate_font_weights(&config)?;
         should_persist |= initialize_windows_shell(&mut config);
         if should_persist {
             persist(&path, &config)?;
@@ -443,6 +448,18 @@ fn persist(path: &Path, config: &AppConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn validate_font_weights(config: &AppConfig) -> Result<(), String> {
+    for (name, weight) in [
+        ("fontWeight", config.font_weight),
+        ("fontWeightBold", config.font_weight_bold),
+    ] {
+        if !(1..=1000).contains(&weight) {
+            return Err(format!("{name} must be between 1 and 1000."));
+        }
+    }
+    Ok(())
+}
+
 fn validate(config: &AppConfig) -> Result<(), String> {
     if config.font_family.trim().is_empty() {
         return Err("fontFamily must not be empty.".to_owned());
@@ -451,6 +468,7 @@ fn validate(config: &AppConfig) -> Result<(), String> {
     if !(6..=72).contains(&config.font_size) {
         return Err("fontSize must be between 6 and 72.".to_owned());
     }
+    validate_font_weights(config)?;
 
     if !(1..=5).contains(&config.terminal_motion.motion) {
         return Err("terminalMotion.motion must be between 1 and 5.".to_owned());
@@ -535,6 +553,8 @@ mod tests {
 
         assert_eq!(config.start_directory, "~/");
         assert_eq!(config.font_size, 14);
+        assert_eq!(config.font_weight, 400);
+        assert_eq!(config.font_weight_bold, 700);
         assert_eq!(config.theme["name"], "Vesper");
         assert_eq!(config.cursor_animation, CursorAnimation::Liquid);
         assert_eq!(config.liquid_cursor.animation_length, 125);
@@ -552,6 +572,41 @@ mod tests {
         assert!(store.path().is_file());
 
         fs::remove_dir_all(directory).expect("remove test directory");
+    }
+
+    #[test]
+    fn font_weights_default_for_legacy_configs_and_round_trip() {
+        let directory = tempfile::tempdir().expect("test directory");
+        let home = directory.path();
+        let path = home.join("pnex-config.json");
+        fs::write(&path, r#"{"fontFamily":"monospace"}"#).unwrap();
+        let store = ConfigStore::load(home.to_path_buf()).unwrap();
+        let mut config = store.get().unwrap();
+        assert_eq!((config.font_weight, config.font_weight_bold), (400, 700));
+
+        config.font_weight = 500;
+        config.font_weight_bold = 800;
+        store.save(config).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["fontWeight"], 500);
+        assert_eq!(saved["fontWeightBold"], 800);
+        let store = ConfigStore::load(home.to_path_buf()).unwrap();
+        let config = store.get().unwrap();
+        assert_eq!((config.font_weight, config.font_weight_bold), (500, 800));
+    }
+
+    #[test]
+    fn rejects_invalid_font_weights_on_load_and_save() {
+        let directory = tempfile::tempdir().unwrap();
+        let home = directory.path();
+        let store = ConfigStore::load(home.to_path_buf()).unwrap();
+        let mut config = store.get().unwrap();
+        config.font_weight = 0;
+        assert!(store.save(config).unwrap_err().contains("fontWeight"));
+
+        fs::write(home.join("pnex-config.json"), r#"{"fontWeightBold":1001}"#).unwrap();
+        let error = ConfigStore::load(home.to_path_buf()).err().unwrap();
+        assert!(error.contains("fontWeightBold"));
     }
 
     #[test]

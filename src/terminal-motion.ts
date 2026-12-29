@@ -72,7 +72,8 @@ export class TerminalMotion {
   private maskDirty = true;
   private cols = 0;
   private rows = 0;
-  private fontFamily?: string;
+  private font = "";
+  private boldFont = "";
   private readonly particles: TerminalParticles;
   private readonly emitterRows = new Map<number, ParticleEmitter[]>();
   private hudEmitters: ParticleEmitter[] = [];
@@ -93,7 +94,6 @@ export class TerminalMotion {
   private buffer?: Terminal["buffer"]["active"];
   private width = 0;
   private height = 0;
-  private fontSize = 0;
   private pulses: Animation[] = [];
   private lastPulseAt = Number.NEGATIVE_INFINITY;
   private readonly stopPulse = (): void => {
@@ -333,7 +333,7 @@ export class TerminalMotion {
       const style = this.colorStyle(rgb);
       context.fillStyle = style.css;
       context.globalAlpha = style.alpha * (flags & 1 ? 0.5 : 1);
-      context.font = `${flags & 2 ? "italic " : ""}${flags & 4 ? "bold " : ""}${this.fontSize}px ${this.fontFamily}`;
+      context.font = `${flags & 2 ? "italic " : ""}${flags & 4 ? this.boldFont : this.font}`;
       context.fillText(text, x * cellWidth, top + cellHeight / 2);
     }
     context.restore();
@@ -421,12 +421,14 @@ export class TerminalMotion {
     const cellWidth = this.width / terminal.cols;
     const cellHeight = this.height / terminal.rows;
     const fontSize = terminal.options.fontSize || 14;
-    const fontFamily = terminal.options.fontFamily;
-    if (terminal.cols !== this.cols || terminal.rows !== this.rows || fontSize !== this.fontSize || fontFamily !== this.fontFamily) {
+    const { fontFamily, fontWeight = 400, fontWeightBold = 700 } = terminal.options;
+    const font = `${fontWeight} ${fontSize}px ${fontFamily}`;
+    const boldFont = `${fontWeightBold} ${fontSize}px ${fontFamily}`;
+    if (terminal.cols !== this.cols || terminal.rows !== this.rows || font !== this.font || boldFont !== this.boldFont) {
       this.cols = terminal.cols;
       this.rows = terminal.rows;
-      this.fontSize = fontSize;
-      this.fontFamily = fontFamily;
+      this.font = font;
+      this.boldFont = boldFont;
       this.maskDirty = true;
       this.hudDirty = true;
     }

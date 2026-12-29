@@ -2,6 +2,21 @@
 
 Sem argumentos, `pnex` abre o desktop Tauri. O mesmo executável com `--web` serve a interface no navegador sem abrir uma janela. Os dois modos usam o mesmo terminal xterm.js, prompt, temas, cursor líquido e Terminal Motion.
 
+## Fonte do terminal
+
+No desktop e na web, edite estes campos em `~/pnex-config.json` no computador que executa o PNEX. Reinicie o aplicativo ou o servidor web para aplicar as mudanças.
+
+```json
+{
+  "fontFamily": "JetBrainsMono NF, monospace",
+  "fontSize": 14,
+  "fontWeight": 400,
+  "fontWeightBold": 700
+}
+```
+
+Os pesos aceitam inteiros de 1 a 1000. Sem esses campos, o texto normal usa 400 e o negrito usa 700. Se a fonte não oferecer o peso escolhido, o sistema usa uma variante disponível.
+
 ## Modo web
 
 Execute no terminal:
@@ -26,7 +41,7 @@ No celular, a barra com Esc, Tab, Ctrl, Alt e setas aparece só quando o teclado
 
 A web usa as configurações visuais do servidor na inicialização. A escolha em **Theme** fica no navegador e é compartilhada entre as abas, sem alterar o desktop.
 
-O terminal web usa a família e o tamanho de fonte da configuração do PNEX no servidor. A JetBrainsMono NF vem com o app ([Nerd Fonts 3.4.0](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.4.0), [licença SIL OFL](public/licenses/JetBrainsMonoNerdFont-OFL.txt)), sem exigir instalação no dispositivo que abre o navegador.
+A versão web inclui a JetBrainsMono NF nos pesos 400 e 700 ([Nerd Fonts 3.4.0](https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.4.0), [licença SIL OFL](public/licenses/JetBrainsMonoNerdFont-OFL.txt)), sem exigir instalação no dispositivo que abre o navegador.
 
 Trate `~/pnex-web.json` como senha: não compartilhe o arquivo. Para trocar o token, pare o servidor, remova esse arquivo e inicie novamente. Em automação, `pnex --web --web-token-stdin` aceita um token de 64 caracteres hexadecimais minúsculos pela entrada padrão só para aquela execução, sem alterar o arquivo. Não passe o segredo na linha de comando.
 

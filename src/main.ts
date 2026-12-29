@@ -27,6 +27,8 @@ export interface AppConfig {
   startDirectory?: string;
   fontSize: number;
   fontFamily: string;
+  fontWeight: number;
+  fontWeightBold: number;
   theme: unknown;
   uiThemeName?: string;
   cursorAnimation?: CursorAnimation;
@@ -421,6 +423,7 @@ function createTerminal(config: AppConfig): {
   applyTheme(theme, appearance);
   document.documentElement.style.setProperty("--terminal-font-family", config.fontFamily);
   document.documentElement.style.setProperty("--terminal-font-size", `${config.fontSize}px`);
+  document.documentElement.style.setProperty("--terminal-font-weight", String(config.fontWeight));
   const terminal = new Terminal({
     allowProposedApi: true,
     // The opaque window needs no background transparency; xterm's transparent
@@ -431,6 +434,8 @@ function createTerminal(config: AppConfig): {
     cursorStyle: "block",
     fontFamily: config.fontFamily,
     fontSize: config.fontSize,
+    fontWeight: config.fontWeight,
+    fontWeightBold: config.fontWeightBold,
     scrollback: 2_000,
     minimumContrastRatio: appearance.minimumContrastRatio,
     theme: toXtermTheme(theme, cursorAnimation, appearance),

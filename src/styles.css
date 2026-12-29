@@ -334,6 +334,7 @@ nav,
   color: var(--terminal-foreground);
   font-family: var(--terminal-font-family);
   font-size: var(--terminal-font-size);
+  font-weight: var(--terminal-font-weight, 400);
   font-variant-ligatures: none;
   white-space: pre;
 }
@@ -386,6 +387,7 @@ nav,
   color: var(--terminal-foreground);
   font-family: var(--terminal-font-family);
   font-size: var(--terminal-font-size);
+  font-weight: var(--terminal-font-weight, 400);
   line-height: 1;
   white-space: nowrap;
   isolation: isolate;
