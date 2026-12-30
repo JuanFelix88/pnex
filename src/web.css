@@ -84,7 +84,7 @@
   margin-left: var(--visible-left, 0px);
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 36px), 1fr));
   gap: 4px;
-  padding: 4px 6px max(4px, env(safe-area-inset-bottom));
+  padding: 4px 2px max(4px, env(safe-area-inset-bottom));
   border-top: 1px solid var(--terminal-border);
   background: var(--terminal-background);
   user-select: none;
@@ -97,10 +97,18 @@
 
 #mobile-keys button {
   min-width: 0;
-  min-height: 38px;
+  min-height: 44px;
+  position: relative;
   padding: 0;
   border-radius: 3px;
   background: var(--titlebar-hover);
+}
+
+/* Split the 4px gap between adjacent touch targets without overlapping. */
+#mobile-keys button::after {
+  content: "";
+  position: absolute;
+  inset: -2px;
 }
 
 #mobile-keys button:is(:active, [aria-pressed="true"]) {
